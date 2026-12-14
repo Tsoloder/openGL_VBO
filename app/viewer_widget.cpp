@@ -44,7 +44,8 @@ DisplayOptions::DisplayOptions()
     : show_faces(true), show_edges(true), show_points(false), show_blocks(false),
       face_mode(kFaceSolidWire), point_shape(kPointDot), point_size(4.0f),
       face_alpha(1.0f), grad_face(kGradientOff), grad_edge(kGradientOff),
-      show_axes(true), color_by_entity(false), colormap(false), show_poles(false),
+      show_axes(true), color_by_entity(false), colormap(false),
+      slice_cell_edges(true), show_poles(false),
       show_normals(false), filter_on(false), filter_lo(0.0f), filter_hi(1.0f),
       pick_mask(kPickBlock | kPickFace | kPickEdge) {}
 
@@ -161,9 +162,14 @@ ViewerWidget::ViewerWidget(QWidget* parent)
       gl_ok_(false), fps_(0.0f), last_frame_ms_(0.0f), last_edge_lod_(0),
       znear_(1e-4f), zfar_(1e6f),
       field_min_(0.0f), field_max_(1.0f), field_valid_(false),
+      active_field_(-1),
+      cell_tbo_ok_(false), node_tbo_ok_(false),
+      tbo_enabled_(std::getenv("MVW_NO_TBO") == 0),
+      field_source_(0), field_tbo_bytes_(0),
       slice_on_(false), slice_axis_(2), slice_pos_(0.5f),
       slice_any_(false), plane_d_(0.0f),
       slice_n1_(0), slice_n2_(0), slice_layer_(0), pole_count_(0),
+      slice_cell_edges_prev_(true),
       link_dirty_(true), link_cell_(0xFFFFFFFFu),
       normals_dist_(-1.0f), normal_count_(0), last_t_(0.0) {
     target_[0] = target_[1] = target_[2] = 0.0f;
@@ -285,6 +291,14 @@ void ViewerWidget::set_options(const DisplayOptions& o) {
     opt_ = o;
     show_edges_ = o.show_edges;
     show_points_ = o.show_points;
+    // 切片单元棱是切片几何的一部分，开关变化要在当前上下文里重建一次
+    const bool edges_changed = (o.slice_cell_edges != slice_cell_edges_prev_);
+    slice_cell_edges_prev_ = o.slice_cell_edges;
+    if (gl_ok_ && slice_on_ && edges_changed) {
+        makeCurrent();
+        rebuild_slice_aux_geometry();
+        doneCurrent();
+    }
     update();
 }
 
@@ -455,6 +469,7 @@ bool ViewerWidget::build_scene() {
     block_entity_.assign(nb, 0);
     block_quad_cell_.assign(nb, (const u32*)0);
     block_quad_cell_count_.assign(nb, 0);
+    block_topo_rec_.assign(nb, 0xFFFFFFFFu);
     for (u32 i = 0; i < nb; ++i) {
         if (i < boxes.size()) block_radius_[i] = (f32)boxes[i].radius();
         if (block_radius_[i] < 1e-6f) block_radius_[i] = 1e-6f;
@@ -469,12 +484,15 @@ bool ViewerWidget::build_scene() {
         const void* vb = pack_.block_vertex(i);
         const void* ib = pack_.block_index(i);
         if (!vb || r->vertex_bytes == 0) continue;
+        // v10：单元拓扑记录不建 VAO，只登记下标给切片用
+        if (r->kind == kGeomCellTopo && r->id < nb) block_topo_rec_[r->id] = i;
         const GLenum it = (r->index_type == kIndexU16) ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
 
         GeometryHandle* dst = 0;
         if ((r->kind == kGeomFace || r->kind == kGeomFaceInner) && r->lod < 3) {
             FaceGroup* fg = face_group(geoms_[r->id], r->entity_id);
             dst = &fg->h[r->lod];
+            fg->rec[r->lod] = i;
         }
         else if (r->kind == kGeomEdge && r->lod < 5)   dst = &geoms_[r->id].edge[r->lod];
         else if (r->kind == kGeomPoint)                dst = &geoms_[r->id].point;
@@ -562,6 +580,17 @@ bool ViewerWidget::build_scene() {
     }
     std::fprintf(stderr, "[cfdviewer] records=%u geom_built=%u blocks=%u edge_geom=%s\n",
                  nrec, built, nb, edge_geom_missing_ ? "missing" : "ok");
+    // 变量列表在 build_scene 之前就建好了。先建 TBO 表，能走 GPU 采样就不重烘顶点。
+    build_field_tbos();
+    if (active_field_ >= 0) {
+        choose_field_source();
+        if (field_source_ != 0) {
+            std::fprintf(stderr, "[field] 采样源=TBO(%s)，切换变量不重烘顶点\n",
+                         field_source_ == 1 ? "单元场" : "节点场");
+        } else {
+            apply_field_to_vertices();
+        }
+    }
     return built > 0;
 }
 
@@ -628,7 +657,9 @@ bool ViewerWidget::reload_block(u32 b) {
 
             GeometryHandle* dst = 0;
             if (is_face && r->lod < 3) {
-                dst = &face_group(g, r->entity_id)->h[r->lod];
+                FaceGroup* fg = face_group(g, r->entity_id);
+                dst = &fg->h[r->lod];
+                fg->rec[r->lod] = i;
             } else if (r->kind == kGeomEdge && r->lod < 5) {
                 dst = &g.edge[r->lod];
             } else if (r->kind == kGeomPoint) {
@@ -668,6 +699,10 @@ bool ViewerWidget::reload_block(u32 b) {
     // 块边界框：只补这一块，不惊动其他块
     build_one_block_box(b);
 
+    // 重传回来的几何带的是打包时烘好的标量，不是当前变量，这里补一次。
+    // 走 TBO 采样时着色器不看顶点标量，不需要重烘。
+    if (active_field_ >= 0 && field_source_ == 0) apply_field_to_vertices();
+
     doneCurrent();
     update();
     return true;
@@ -675,6 +710,7 @@ bool ViewerWidget::reload_block(u32 b) {
 
 void ViewerWidget::release_all_geometry() {
     if (!gl_ok_) return;
+    release_field_tbos();
     for (size_t b = 0; b < geoms_.size(); ++b) {
         GeomSet& g = geoms_[b];
         for (size_t i = 0; i < g.faces.size(); ++i)
@@ -1143,48 +1179,514 @@ void ViewerWidget::paintEvent(QPaintEvent* e) {
 }
 
 void ViewerWidget::scan_field_range() {
+    build_field_list();
+}
+
+// ---------------------------------------------------------------------------
+// 场数据：包里每个标量都进列表，cell / node 关联都认。
+// 默认变量优先取第一个单元场——真实 CFD 解（CellCenter）是这一类，
+// 以前只认节点场，所以这类算例的云图只能拿底色糊过去。
+// ---------------------------------------------------------------------------
+void ViewerWidget::build_field_list() {
+    fields_.clear();
+    active_field_ = -1;
     field_valid_ = false;
     field_min_ = 0.0f;
     field_max_ = 1.0f;
     field_name_.clear();
     if (!pack_.valid()) return;
 
-    u32 found = 0xFFFFFFFFu;
     for (u32 i = 0; i < pack_.field_count(); ++i) {
         const FieldRecord* fr = pack_.field(i);
-        if (!fr || fr->type != kFieldScalar || fr->comps != 1) continue;
-        if (fr->assoc != kAssocCell) continue;
-        found = i;
-        field_name_ = QString::fromLatin1(fr->name);
-        break;
+        if (!fr || fr->type != kFieldScalar || fr->comps != 1 || fr->count == 0) continue;
+        if (fr->assoc != kAssocCell && fr->assoc != kAssocNode) continue;
+        FieldInfo fi;
+        fi.name = QString::fromLatin1(fr->name);
+        fi.rec = i;
+        fi.assoc = fr->assoc;
+        fields_.push_back(fi);
     }
-    // 只有节点场时（比如 CGNS），色标范围也取它
-    if (found == 0xFFFFFFFFu) {
-        for (u32 i = 0; i < pack_.field_count(); ++i) {
-            const FieldRecord* fr = pack_.field(i);
-            if (!fr || fr->type != kFieldScalar || fr->comps != 1) continue;
-            if (fr->assoc != kAssocNode) continue;
-            found = i;
-            field_name_ = QString::fromLatin1(fr->name);
-            break;
+
+    int pick = -1;
+    for (size_t i = 0; i < fields_.size(); ++i) {
+        if (fields_[i].assoc == kAssocCell) { pick = (int)i; break; }
+    }
+    if (pick < 0 && !fields_.empty()) pick = 0;
+    if (pick < 0) return;
+
+    ensure_field_range((size_t)pick);
+    active_field_ = pick;
+    field_name_ = fields_[pick].name;
+    field_min_ = fields_[pick].lo;
+    field_max_ = fields_[pick].hi;
+    field_valid_ = true;
+    std::fprintf(stderr, "[field] 变量 %u 个，默认=%s（%s）范围 %.4g .. %.4g\n",
+                 (unsigned)fields_.size(), field_name_.toUtf8().constData(),
+                 fields_[pick].assoc == kAssocCell ? "单元" : "节点",
+                 (double)field_min_, (double)field_max_);
+    // 这里不碰显存：几何还没建（或还是上一个包的）。build_scene 末尾会统一落到顶点。
+}
+
+void ViewerWidget::ensure_field_range(size_t i) {
+    if (i >= fields_.size()) return;
+    FieldInfo& fi = fields_[i];
+    if (fi.range_ok) return;
+    const FieldRecord* fr = pack_.field(fi.rec);
+    const float* v = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    if (!fr || !v || fr->count == 0) {
+        fi.lo = 0.0f; fi.hi = 1.0f; fi.range_ok = true;
+        return;
+    }
+    float lo = v[0], hi = v[0];
+    for (u64 k = 1; k < fr->count; ++k) {
+        if (v[k] < lo) lo = v[k];
+        if (v[k] > hi) hi = v[k];
+    }
+    if (!(hi > lo)) hi = lo + 1.0f;
+    fi.lo = lo;
+    fi.hi = hi;
+    fi.range_ok = true;
+}
+
+QString ViewerWidget::field_name(int i) const {
+    if (i < 0 || i >= (int)fields_.size()) return QString();
+    const FieldInfo& fi = fields_[(size_t)i];
+    return fi.assoc == kAssocCell ? QString::fromUtf8("%1（单元）").arg(fi.name)
+                                  : QString::fromUtf8("%1（节点）").arg(fi.name);
+}
+
+bool ViewerWidget::has_cell_topology() const {
+    if (!pack_.valid()) return false;
+    for (u32 i = 0; i < pack_.block_count(); ++i) {
+        const BlockRecord* r = pack_.block(i);
+        if (r && r->kind == kGeomCellTopo && r->aux_bytes >= sizeof(CellTopoAux)) return true;
+    }
+    return false;
+}
+
+bool ViewerWidget::cell_topology(u32 block, const CellTopoAux** th, const BlockRecord** rec,
+                                 const u16** pos, const u32** cell_off,
+                                 const u32** cell_node, const u32** cell_global,
+                                 const u32** node_global) const {
+    if (!pack_.valid()) return false;
+    u32 ri = 0xFFFFFFFFu;
+    if (block < block_topo_rec_.size()) ri = block_topo_rec_[block];
+    if (ri == 0xFFFFFFFFu) {
+        for (u32 i = 0; i < pack_.block_count(); ++i) {
+            const BlockRecord* r = pack_.block(i);
+            if (r && r->kind == kGeomCellTopo && r->id == block) { ri = i; break; }
         }
     }
-    if (found == 0xFFFFFFFFu) return;
+    if (ri == 0xFFFFFFFFu) return false;
 
-    const FieldRecord* fr = pack_.field(found);
-    const float* v = (const float*)pack_.field_data(found);
-    if (!fr || !v || fr->count == 0) return;
+    const BlockRecord* r = pack_.block(ri);
+    if (!r) return false;
+    u64 ab = 0;
+    const void* aux = pack_.block_aux(ri, &ab);
+    if (!aux || ab < sizeof(CellTopoAux)) return false;
+    const CellTopoAux* h = (const CellTopoAux*)aux;
+    if (h->ncell == 0 || h->nnode == 0) return false;
 
-    float lo = v[0], hi = v[0];
-    for (u64 i = 1; i < fr->count; ++i) {
-        const float x = v[i];
-        if (x < lo) lo = x;
-        if (x > hi) hi = x;
+    const u64 end_off = (u64)h->off_cell_off + (u64)(h->ncell + 1) * 4;
+    const u64 end_glob = (u64)h->off_cell_global + (u64)h->ncell * 4;
+    if (end_off > ab || end_glob > ab) return false;
+    const u32* coff = (const u32*)((const u8*)aux + h->off_cell_off);
+    const u32 total = coff[h->ncell];
+    const u64 end_node = (u64)h->off_cell_node + (u64)total * 4;
+    if (end_node > ab) return false;
+    const u32* nglob = 0;
+    if (h->off_node_global != 0) {
+        const u64 end_ng = (u64)h->off_node_global + (u64)h->nnode * 4;
+        if (end_ng > ab) return false;
+        nglob = (const u32*)((const u8*)aux + h->off_node_global);
     }
-    if (!(hi > lo)) { hi = lo + 1.0f; }
-    field_min_ = lo;
-    field_max_ = hi;
+
+    const void* vtx = pack_.block_vertex(ri);
+    const u64 need_pos = (u64)h->nnode * 6;
+    if (!vtx || r->vertex_bytes < need_pos) return false;
+
+    if (th) *th = h;
+    if (rec) *rec = r;
+    if (pos) *pos = (const u16*)vtx;
+    if (cell_off) *cell_off = coff;
+    if (cell_node) *cell_node = (const u32*)((const u8*)aux + h->off_cell_node);
+    if (cell_global) *cell_global = (const u32*)((const u8*)aux + h->off_cell_global);
+    if (node_global) *node_global = nglob;
+    return true;
+}
+
+float ViewerWidget::field_t_for_cell(u64 cell) const {
+    if (active_field_ < 0 || active_field_ >= (int)fields_.size()) return -1.0f;
+    const FieldInfo& fi = fields_[(size_t)active_field_];
+    if (fi.assoc != kAssocCell) return -1.0f;
+    const FieldRecord* fr = pack_.field(fi.rec);
+    const float* v = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    if (!fr || !v || cell >= fr->count) return -1.0f;
+    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
+    float t = (v[cell] - fi.lo) / span;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t;
+}
+
+float ViewerWidget::field_t_for_node(u64 node) const {
+    if (active_field_ < 0 || active_field_ >= (int)fields_.size()) return -1.0f;
+    const FieldInfo& fi = fields_[(size_t)active_field_];
+    if (fi.assoc != kAssocNode) return -1.0f;
+    const FieldRecord* fr = pack_.field(fi.rec);
+    const float* v = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    if (!fr || !v || node >= fr->count) return -1.0f;
+    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
+    float t = (v[node] - fi.lo) / span;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t;
+}
+
+bool ViewerWidget::set_active_field(int i) {
+    if (i < 0 || i >= (int)fields_.size()) return false;
+    ensure_field_range((size_t)i);
+    active_field_ = i;
+    field_name_ = fields_[(size_t)i].name;
+    field_min_ = fields_[(size_t)i].lo;
+    field_max_ = fields_[(size_t)i].hi;
     field_valid_ = true;
+    if (gl_ok_) {
+        makeCurrent();
+        choose_field_source();
+        if (field_source_ == 0) apply_field_to_vertices();
+        rebuild_slice();
+        doneCurrent();
+    }
+    std::fprintf(stderr, "[field] 切到 %s（%s）范围 %.4g .. %.4g，采样源=%s\n",
+                 field_name_.toUtf8().constData(),
+                 fields_[(size_t)i].assoc == kAssocCell ? "单元" : "节点",
+                 (double)field_min_, (double)field_max_,
+                 field_source_ == 1 ? "TBO单元" : (field_source_ == 2 ? "TBO节点" : "顶点属性"));
+    update();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 把活跃变量重烘到面几何的顶点标量（第 4 个 u16）。几何不动，只改这 2 字节。
+//
+// 单元场：按块遍历面 L0 记录的三角形，quad->cell 给出每个三角形所属单元，
+//         把该单元的值累加到三个局部顶点上，最后取平均（等价于节点插值）。
+// 节点场：用包里的「局部顶点 → 全局节点号」表直接查。
+//
+// 上传按 1 MB 分片，避免 1 亿单元的包一次性拷出 780 MB 临时缓冲。
+// ---------------------------------------------------------------------------
+void ViewerWidget::apply_field_to_vertices() {
+    if (!gl_ok_ || active_field_ < 0 || active_field_ >= (int)fields_.size()) return;
+    if (!pack_.valid()) return;
+    const FieldInfo& fi = fields_[(size_t)active_field_];
+    const FieldRecord* fr = pack_.field(fi.rec);
+    const float* vals = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    if (!fr || !vals || fr->count == 0) return;
+    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
+    const bool cell_assoc = (fi.assoc == kAssocCell);
+    bool warned_no_map = false;
+
+    const u64 kChunk = 1u << 20;
+    std::vector<u8> buf;
+    try {
+        buf.resize((size_t)kChunk);
+    } catch (...) {
+        return;
+    }
+
+    for (u32 b = 0; b < (u32)geoms_.size(); ++b) {
+        GeomSet& g = geoms_[b];
+        if (g.faces.empty()) continue;
+
+        // 找拥有顶点缓冲的那条记录（ref_record == 0），组号更大的都共享它
+        u32 owner_rec = 0xFFFFFFFFu;
+        GeometryHandle owner_h;
+        for (size_t gi = 0; gi < g.faces.size(); ++gi) {
+            FaceGroup& fg = g.faces[gi];
+            if (fg.rec[0] == 0xFFFFFFFFu || fg.h[0].vao == 0) continue;
+            const BlockRecord* rr = pack_.block(fg.rec[0]);
+            if (rr && rr->ref_record == 0) {
+                owner_rec = fg.rec[0];
+                owner_h = fg.h[0];
+                break;
+            }
+        }
+        if (owner_rec == 0xFFFFFFFFu) continue;
+
+        SegPlace place;
+        if (!dev_.pool_static().place_of(owner_h.seg, place)) continue;
+        if (place.v_bytes == 0 || (place.v_bytes % 8) != 0) continue;
+        const u32 nvert = (u32)(place.v_bytes / 8);
+
+        std::vector<float> acc;
+        std::vector<float> cnt;
+        try {
+            acc.assign((size_t)nvert, 0.0f);
+            cnt.assign((size_t)nvert, 0.0f);
+        } catch (...) {
+            return;
+        }
+
+        if (cell_assoc) {
+            for (size_t gi = 0; gi < g.faces.size(); ++gi) {
+                FaceGroup& fg = g.faces[gi];
+                const u32 rec = fg.rec[0];
+                if (rec == 0xFFFFFFFFu) continue;
+                const BlockRecord* rr = pack_.block(rec);
+                if (!rr || rr->kind != kGeomFace || rr->lod != 0 || rr->index_bytes == 0) continue;
+                const void* ib = pack_.block_index(rec);
+                if (!ib) continue;
+                // 索引宽度随块变：小包用 u16，大包用 u32。这里必须按记录头走，
+                // 不能一律当 u32 读，否则整块的标量对到错顶点上。
+                const bool idx16 = (rr->index_type == kIndexU16);
+                const u16* idx_u16 = idx16 ? (const u16*)ib : 0;
+                const u32* idx_u32 = idx16 ? 0 : (const u32*)ib;
+                u64 ab = 0;
+                const void* aux = pack_.block_aux(rec, &ab);
+                if (!aux || ab < sizeof(TopoAux)) continue;
+                const TopoAux* th = (const TopoAux*)aux;
+                const u64 end = (u64)th->off_quad_cell + (u64)th->nquad * 4;
+                if (th->nquad == 0 || end > ab) continue;
+                const u32* qc = (const u32*)((const u8*)aux + th->off_quad_cell);
+                const size_t esz = idx16 ? 2u : 4u;
+                const size_t ntri = (size_t)(rr->index_bytes / esz / 3);
+                // quad_cell 的粒度随网格类型变：
+                //   三角形面（非结构）：一个条目对应一个三角形（1:1）
+                //   四边形面（结构）：一个条目对应一个四边形 = 2 个三角形
+                // 不区分就会只着色前一半三角形，表现是一块一块的暗斑。
+                const u32 per = th->face_edges_per ? th->face_edges_per : 3u;
+                const size_t quad_count = th->nquad;
+                const size_t tris_per = (per >= 4) ? 2u : 1u;
+                for (size_t q = 0; q < quad_count; ++q) {
+                    const u32 cell = qc[q] & 0x0FFFFFFFu;
+                    if (cell >= fr->count) continue;
+                    const float v = vals[cell];
+                    for (size_t sub = 0; sub < tris_per; ++sub) {
+                        const size_t t = q * tris_per + sub;
+                        if (t >= ntri) break;
+                        for (int k = 0; k < 3; ++k) {
+                            const size_t ti = t * 3 + (size_t)k;
+                            const u32 vi = idx16 ? (u32)idx_u16[ti] : idx_u32[ti];
+                            if (vi < nvert) { acc[vi] += v; cnt[vi] += 1.0f; }
+                        }
+                    }
+                }
+            }
+        } else {
+            u64 ab = 0;
+            const void* aux = pack_.block_aux(owner_rec, &ab);
+            const TopoAux* th = (aux && ab >= sizeof(TopoAux)) ? (const TopoAux*)aux : 0;
+            const u32* vmap = 0;
+            if (th && th->off_vertex_node != 0) {
+                const u64 endv = (u64)th->off_vertex_node + (u64)nvert * 4;
+                if (endv <= ab) vmap = (const u32*)((const u8*)aux + th->off_vertex_node);
+            }
+            if (!vmap) {
+                if (!warned_no_map) {
+                    std::fprintf(stderr, "[field] 包里没有顶点→节点映射，节点场只能显示打包时烘好的那一份\n");
+                    warned_no_map = true;
+                }
+                continue;
+            }
+            for (u32 v = 0; v < nvert; ++v) {
+                const u32 gn = vmap[v];
+                if (gn < fr->count) { acc[v] = vals[gn]; cnt[v] = 1.0f; }
+            }
+        }
+
+        const u8* srcv = (const u8*)pack_.block_vertex(owner_rec);
+        if (!srcv) continue;
+        const u64 vbytes = place.v_bytes;
+        for (u64 off = 0; off < vbytes; off += kChunk) {
+            u64 n = vbytes - off;
+            if (n > kChunk) n = kChunk;
+            n -= (n % 8);
+            if (n == 0) break;
+            std::memcpy(buf.data(), srcv + off, (size_t)n);
+            for (u64 k = 0; k < n; k += 8) {
+                const u32 v = (u32)((off + k) / 8);
+                float t = 0.0f;
+                if (v < nvert && cnt[v] > 0.0f) t = acc[v] / cnt[v];
+                t = (t - fi.lo) / span;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                const u16 q = (u16)(t * 65535.0f + 0.5f);
+                buf[(size_t)k + 6] = (u8)(q & 0xFF);
+                buf[(size_t)k + 7] = (u8)(q >> 8);
+            }
+            dev_.pool_static().write_verts(owner_h.seg, off, buf.data(), n);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TBO 场采样。
+//
+// 单元场：把每个面记录的 quad→cell 展开成「每三角形一个单元号」，拼成一张
+//         u32 表；片元里用 gl_PrimitiveID + 记录起点去查。
+// 节点场：把每块的「局部顶点→全局节点号」拼成一张 u32 表；顶点里用
+//         gl_VertexID + 块起点去查。
+// 两者都只要求「一次上传」，之后切换变量只换一张 R32F 纹理。
+// ---------------------------------------------------------------------------
+void ViewerWidget::release_field_tbos() {
+    for (size_t i = 0; i < field_tbo_.size(); ++i) dev_.destroy_tbo(field_tbo_[i].tbo);
+    field_tbo_.clear();
+    dev_.destroy_tbo(cell_tri_tbo_);
+    dev_.destroy_tbo(node_map_tbo_);
+    dev_.destroy_tbo(dummy_tbo_);
+    cell_tri_base_.clear();
+    cell_tri_count_.clear();
+    node_map_base_.clear();
+    node_map_count_.clear();
+    cell_tbo_ok_ = false;
+    node_tbo_ok_ = false;
+    field_source_ = 0;
+    field_tbo_bytes_ = 0;
+}
+
+void ViewerWidget::build_field_tbos() {
+    release_field_tbos();
+    if (!gl_ok_ || !pack_.valid() || !tbo_enabled_) return;
+
+    // 采样器占位：1 个 float + 1 个 uint。
+    // 着色器里两个 samplerBuffer 都声明了，没绑纹理时部分驱动会报不完整。
+    {
+        const float f = 0.0f;
+        dev_.create_tbo(&f, sizeof(f), GL_R32F, dummy_tbo_);
+    }
+
+    bool has_cell = false, has_node = false;
+    for (size_t i = 0; i < fields_.size(); ++i) {
+        if (fields_[i].assoc == kAssocCell) has_cell = true;
+        if (fields_[i].assoc == kAssocNode) has_node = true;
+    }
+
+    const u32 nrec = pack_.block_count();
+    const u32 nb = pack_.header().max_block_id;
+
+    // ---- 三角形 → 单元 ----
+    if (has_cell) {
+        cell_tri_base_.assign(nrec, 0xFFFFFFFFu);
+        cell_tri_count_.assign(nrec, 0);
+        std::vector<u32> tri;
+        bool complete = true;
+        for (u32 i = 0; i < nrec; ++i) {
+            const BlockRecord* r = pack_.block(i);
+            if (!r || r->kind != kGeomFace || r->lod != 0) continue;
+            if (r->index_bytes == 0) { complete = false; continue; }
+            u64 ab = 0;
+            const void* aux = pack_.block_aux(i, &ab);
+            if (!aux || ab < sizeof(TopoAux)) { complete = false; continue; }
+            const TopoAux* th = (const TopoAux*)aux;
+            const u64 endq = (u64)th->off_quad_cell + (u64)th->nquad * 4;
+            if (th->nquad == 0 || endq > ab) { complete = false; continue; }
+            const u32 per = th->face_edges_per ? th->face_edges_per : 3u;
+            const u32 tris_per = (per >= 4) ? 2u : 1u;
+            const u32 esz = (r->index_type == kIndexU16) ? 2u : 4u;
+            const u64 ntri = r->index_bytes / esz / 3;
+            if (ntri != (u64)th->nquad * tris_per) { complete = false; continue; }
+            const u32* qc = (const u32*)((const u8*)aux + th->off_quad_cell);
+            const u32 base = (u32)tri.size();
+            for (u32 q = 0; q < th->nquad; ++q) {
+                const u32 cell = qc[q] & 0x0FFFFFFFu;
+                for (u32 s = 0; s < tris_per; ++s) tri.push_back(cell);
+            }
+            cell_tri_base_[i] = base;
+            cell_tri_count_[i] = (u32)ntri;
+        }
+        for (u32 i = 0; i < nrec; ++i) {
+            const BlockRecord* r = pack_.block(i);
+            if (r && r->kind == kGeomFace && r->lod == 0 &&
+                (i >= cell_tri_base_.size() || cell_tri_base_[i] == 0xFFFFFFFFu))
+                complete = false;
+        }
+        if (complete && !tri.empty()) {
+            cell_tbo_ok_ = dev_.create_tbo(tri.data(), (u64)tri.size() * 4,
+                                           GL_R32UI, cell_tri_tbo_);
+            if (cell_tbo_ok_) field_tbo_bytes_ += cell_tri_tbo_.bytes;
+        }
+    }
+
+    // ---- 顶点 → 节点 ----
+    if (has_node) {
+        node_map_base_.assign(nb, 0xFFFFFFFFu);
+        node_map_count_.assign(nb, 0);
+        std::vector<char> has_face(nb, 0);
+        std::vector<u32> maps;
+        bool complete = true;
+        for (u32 i = 0; i < nrec; ++i) {
+            const BlockRecord* r = pack_.block(i);
+            if (!r || r->kind != kGeomFace || r->lod != 0) continue;
+            if (r->id < nb) has_face[r->id] = 1;
+            if (r->ref_record != 0) continue;
+            u64 ab = 0;
+            const void* aux = pack_.block_aux(i, &ab);
+            if (!aux || ab < sizeof(TopoAux)) { complete = false; continue; }
+            const TopoAux* th = (const TopoAux*)aux;
+            const u32 nvert = (u32)(r->vertex_bytes / 8);
+            if (th->off_vertex_node == 0 || nvert == 0) { complete = false; continue; }
+            const u64 endv = (u64)th->off_vertex_node + (u64)nvert * 4;
+            if (endv > ab) { complete = false; continue; }
+            const u32* vmap = (const u32*)((const u8*)aux + th->off_vertex_node);
+            const u32 base = (u32)maps.size();
+            for (u32 v = 0; v < nvert; ++v) maps.push_back(vmap[v]);
+            if (r->id < nb) {
+                node_map_base_[r->id] = base;
+                node_map_count_[r->id] = nvert;
+            }
+        }
+        for (u32 b = 0; b < nb; ++b)
+            if (has_face[b] && node_map_base_[b] == 0xFFFFFFFFu) complete = false;
+        if (complete && !maps.empty()) {
+            node_tbo_ok_ = dev_.create_tbo(maps.data(), (u64)maps.size() * 4,
+                                           GL_R32UI, node_map_tbo_);
+            if (node_tbo_ok_) field_tbo_bytes_ += node_map_tbo_.bytes;
+        }
+    }
+
+    field_tbo_.resize(fields_.size());
+    std::fprintf(stderr,
+                 "[field] TBO 表：三角形→单元=%s 顶点→节点=%s，共 %.1f MB\n",
+                 cell_tbo_ok_ ? "ok" : "n/a", node_tbo_ok_ ? "ok" : "n/a",
+                 (double)field_tbo_bytes_ / 1048576.0);
+}
+
+bool ViewerWidget::ensure_field_tbo(size_t i) {
+    if (i >= fields_.size() || !gl_ok_) return false;
+    if (field_tbo_.size() != fields_.size()) field_tbo_.resize(fields_.size());
+    FieldTboSlot& s = field_tbo_[i];
+    if (s.ready) return s.tbo.valid();
+    const FieldRecord* fr = pack_.field(fields_[i].rec);
+    const void* data = pack_.field_data(fields_[i].rec);
+    if (!fr || !data || fr->count == 0) return false;
+    const u64 need = (u64)fr->count * sizeof(f32);
+    // 缓存上限 1.5 GB：超了就把其它变量的 TBO 放掉，只保当前这个。
+    // 1 亿单元一条场约 400 MB，三四条就该开始淘汰了。
+    const u64 kCap = 1536ull * 1024ull * 1024ull;
+    if (field_tbo_bytes_ + need > kCap) {
+        for (size_t k = 0; k < field_tbo_.size(); ++k) {
+            if (k == i || !field_tbo_[k].ready) continue;
+            field_tbo_bytes_ -= field_tbo_[k].tbo.bytes;
+            dev_.destroy_tbo(field_tbo_[k].tbo);
+            field_tbo_[k].ready = false;
+        }
+    }
+    if (!dev_.create_tbo(data, need, GL_R32F, s.tbo)) return false;
+    s.ready = true;
+    field_tbo_bytes_ += s.tbo.bytes;
+    return true;
+}
+
+void ViewerWidget::choose_field_source() {
+    field_source_ = 0;
+    if (!tbo_enabled_ || active_field_ < 0 || active_field_ >= (int)fields_.size()) return;
+    const FieldInfo& fi = fields_[(size_t)active_field_];
+    if (fi.assoc == kAssocCell && cell_tbo_ok_ && cell_tri_tbo_.valid()) {
+        if (ensure_field_tbo((size_t)active_field_)) field_source_ = 1;
+    } else if (fi.assoc == kAssocNode && node_tbo_ok_ && node_map_tbo_.valid()) {
+        if (ensure_field_tbo((size_t)active_field_)) field_source_ = 2;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,8 +1726,8 @@ void ViewerWidget::print_pool_report() {
 
 void ViewerWidget::print_memory_report() const {
     if (!pack_.valid()) return;
-    mvw::u64 v_face = 0, v_inner = 0, v_edge = 0, v_point = 0;
-    mvw::u64 i_face = 0, i_inner = 0, i_edge = 0, i_point = 0;
+    mvw::u64 v_face = 0, v_inner = 0, v_edge = 0, v_point = 0, v_topo = 0;
+    mvw::u64 i_face = 0, i_inner = 0, i_edge = 0, i_point = 0, i_topo = 0;
     mvw::u64 aux = 0;
     for (mvw::u32 i = 0; i < pack_.block_count(); ++i) {
         const mvw::BlockRecord* r = pack_.block(i);
@@ -1235,11 +1737,13 @@ void ViewerWidget::print_memory_report() const {
             if (r->kind == mvw::kGeomFace)             v_face  += r->vertex_bytes;
             else if (r->kind == mvw::kGeomFaceInner)   v_inner += r->vertex_bytes;
             else if (r->kind == mvw::kGeomEdge)        v_edge  += r->vertex_bytes;
+            else if (r->kind == mvw::kGeomCellTopo)    v_topo  += r->vertex_bytes;
             else                                      v_point += r->vertex_bytes;
         }
         if (r->kind == mvw::kGeomFace)            i_face  += r->index_bytes;
         else if (r->kind == mvw::kGeomFaceInner)  i_inner += r->index_bytes;
         else if (r->kind == mvw::kGeomEdge)       i_edge  += r->index_bytes;
+        else if (r->kind == mvw::kGeomCellTopo)   i_topo  += r->index_bytes;
         else                                      i_point += r->index_bytes;
         aux += r->aux_bytes;
     }
@@ -1251,15 +1755,15 @@ void ViewerWidget::print_memory_report() const {
     const mvw::u64 tbl = (mvw::u64)pack_.block_count() * sizeof(mvw::BlockRecord)
                        + (mvw::u64)pack_.field_count() * sizeof(mvw::FieldRecord)
                        + (mvw::u64)pack_.entity_count() * sizeof(mvw::EntityRecord);
-    const mvw::u64 total = v_face + v_inner + v_edge + v_point
-                         + i_face + i_inner + i_edge + i_point
+    const mvw::u64 total = v_face + v_inner + v_edge + v_point + v_topo
+                         + i_face + i_inner + i_edge + i_point + i_topo
                          + aux + fields + tbl;
     const mvw::u64 cells = pack_.header().cell_count;
     const double mb = 1.0 / 1048576.0;
 
-    std::fprintf(stderr, "[mem] 顶点: 面=%.1f 内部面=%.1f 边=%.1f 点=%.1f MB\n",
+    std::fprintf(stderr, "[mem] 顶点: 面=%.1f 内部面=%.1f 边=%.1f 点=%.1f 单元拓扑=%.1f MB\n",
                  (double)v_face * mb, (double)v_inner * mb,
-                 (double)v_edge * mb, (double)v_point * mb);
+                 (double)v_edge * mb, (double)v_point * mb, (double)v_topo * mb);
     std::fprintf(stderr, "[mem] 索引: 面=%.1f 内部面=%.1f 边=%.1f 点=%.1f MB\n",
                  (double)i_face * mb, (double)i_inner * mb,
                  (double)i_edge * mb, (double)i_point * mb);
@@ -1455,7 +1959,16 @@ int ViewerWidget::select_cells_in_filter() {
 
     const float* fv = 0;
     u64 fcount = 0;
-    for (u32 i = 0; i < pack_.field_count(); ++i) {
+    // 优先用当前变量；它不是单元场时再退回第一个单元场
+    if (active_field_ >= 0 && active_field_ < (int)fields_.size() &&
+        fields_[(size_t)active_field_].assoc == kAssocCell) {
+        const FieldRecord* f = pack_.field(fields_[(size_t)active_field_].rec);
+        if (f && f->type == kFieldScalar && f->comps == 1) {
+            fv = (const float*)pack_.field_data(fields_[(size_t)active_field_].rec);
+            fcount = f->count;
+        }
+    }
+    for (u32 i = 0; !fv && i < pack_.field_count(); ++i) {
         const FieldRecord* f = pack_.field(i);
         if (f && f->type == kFieldScalar && f->assoc == kAssocCell && f->comps == 1) {
             fv = (const float*)pack_.field_data(i);
@@ -1719,8 +2232,23 @@ void ViewerWidget::set_slice_plane(float nx, float ny, float nz, float d, bool o
 void ViewerWidget::rebuild_slice() {
     if (!gl_ok_) return;
     dev_.destroy_geometry(slice_geom_);
-    if (slice_any_) { rebuild_slice_any(); return; }
-    if (!slice_on_ || !slice_available()) return;
+    dev_.destroy_geometry(slice_edge_geom_);
+    dev_.destroy_geometry(slice_sel_geom_);
+    slice_tri_cell_.clear();
+    slice_poly_begin_.clear();
+    slice_poly_count_.clear();
+    slice_poly_cell_.clear();
+    if (!slice_on_) return;
+    if (slice_any_) {
+        // 非均匀/非结构网格没有 header 参数，只能靠块内单元拓扑切
+        if (has_cell_topology()) rebuild_slice_topo(true);
+        else                     rebuild_slice_any();
+        return;
+    }
+    if (!slice_available()) {
+        if (has_cell_topology()) rebuild_slice_topo(false);
+        return;
+    }
 
     const FileHeader& h = pack_.header();
     const u32 axis = (u32)slice_axis_;
@@ -1748,18 +2276,12 @@ void ViewerWidget::rebuild_slice() {
     f64 ex[3] = { ext.x, ext.y, ext.z };
     for (int k = 0; k < 3; ++k) if (ex[k] < 1e-9) ex[k] = 1e-9;
 
-    // 场数据（单元关联的标量）
-    const float* fval = 0;
-    u64 fcount = 0;
-    for (u32 fi = 0; fi < pack_.field_count(); ++fi) {
-        const FieldRecord* f = pack_.field(fi);
-        if (f && f->type == kFieldScalar && f->assoc == kAssocCell && f->comps == 1) {
-            fval = (const float*)pack_.field_data(fi);
-            fcount = f->count;
-            break;
-        }
-    }
-    const f64 fspan = (field_max_ > field_min_) ? ((f64)field_max_ - (f64)field_min_) : 1.0;
+    // 场值：活跃变量。单元场按单元号查，节点场按节点号查（切片顶点就是节点）。
+    const bool has_field = (active_field_ >= 0 && active_field_ < (int)fields_.size());
+    const bool cell_field = has_field && fields_[(size_t)active_field_].assoc == kAssocCell;
+    const bool node_field = has_field && fields_[(size_t)active_field_].assoc == kAssocNode;
+    const u32 nx1 = h.dim[0] + 1;
+    const u32 ny1 = h.dim[1] + 1;
 
     const u32 nv = (n1 + 1) * (n2 + 1);
     std::vector<u16> verts((size_t)nv * 4, 0);
@@ -1781,33 +2303,59 @@ void ViewerWidget::rebuild_slice() {
             verts[vi + 1] = (u16)q[1];
             verts[vi + 2] = (u16)q[2];
 
-            // 场值：取该顶点周围的一个单元（边缘钳住），颜色会偏半个格子，视觉上可接受
-            if (fval && fcount) {
+            if (cell_field || node_field) {
+                float t = -1.0f;
                 u32 ci[3];
                 ci[axis] = layer;
                 ci[a1] = (i < n1) ? i : (n1 - 1);
                 ci[a2] = (j < n2) ? j : (n2 - 1);
-                const u64 cell = ((u64)ci[2] * h.dim[1] + (u64)ci[1]) * h.dim[0] + (u64)ci[0];
-                if (cell < fcount) {
-                    f64 t = ((f64)fval[cell] - (f64)field_min_) / fspan;
-                    if (t < 0.0) t = 0.0;
-                    if (t > 1.0) t = 1.0;
-                    verts[vi + 3] = (u16)(t * 65535.0 + 0.5);
+                if (cell_field) {
+                    const u64 cell = ((u64)ci[2] * h.dim[1] + (u64)ci[1]) * h.dim[0] + (u64)ci[0];
+                    t = field_t_for_cell(cell);
+                } else {
+                    const u32 ni = (i <= n1) ? i : n1;
+                    const u32 nj = (j <= n2) ? j : n2;
+                    u32 na[3], nb[3];
+                    na[axis] = layer; nb[axis] = layer + 1;
+                    na[a1] = nb[a1] = ni;
+                    na[a2] = nb[a2] = nj;
+                    const u64 ida = ((u64)na[2] * ny1 + (u64)na[1]) * nx1 + (u64)na[0];
+                    const u64 idb = ((u64)nb[2] * ny1 + (u64)nb[1]) * nx1 + (u64)nb[0];
+                    const float ta = field_t_for_node(ida);
+                    const float tb = field_t_for_node(idb);
+                    if (ta >= 0.0f && tb >= 0.0f) t = 0.5f * (ta + tb);
+                    else if (ta >= 0.0f) t = ta;
+                    else if (tb >= 0.0f) t = tb;
                 }
+                if (t >= 0.0f) verts[vi + 3] = (u16)((f64)t * 65535.0 + 0.5);
             }
         }
     }
 
     std::vector<u32> idx;
     idx.reserve((size_t)n1 * n2 * 6);
+    slice_tri_cell_.reserve((size_t)n1 * n2 * 2);
+    slice_poly_begin_.reserve((size_t)n1 * n2);
+    slice_poly_count_.reserve((size_t)n1 * n2);
+    slice_poly_cell_.reserve((size_t)n1 * n2);
     for (u32 j = 0; j < n2; ++j) {
         for (u32 i = 0; i < n1; ++i) {
             const u32 v00 = j * (n1 + 1) + i;
             const u32 v10 = v00 + 1;
             const u32 v01 = v00 + (n1 + 1);
             const u32 v11 = v01 + 1;
+            u32 ci[3];
+            ci[axis] = layer;
+            ci[a1] = i;
+            ci[a2] = j;
+            const u64 cell = ((u64)ci[2] * h.dim[1] + (u64)ci[1]) * h.dim[0] + (u64)ci[0];
             idx.push_back(v00); idx.push_back(v10); idx.push_back(v11);
             idx.push_back(v00); idx.push_back(v11); idx.push_back(v01);
+            slice_tri_cell_.push_back((u32)cell);
+            slice_tri_cell_.push_back((u32)cell);
+            slice_poly_begin_.push_back(v00);
+            slice_poly_count_.push_back(4);
+            slice_poly_cell_.push_back((u32)cell);
         }
     }
     if (idx.empty()) return;
@@ -1819,35 +2367,7 @@ void ViewerWidget::rebuild_slice() {
     slice_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
     slice_geom_.extent = Vec3f((f32)ex[0], (f32)ex[1], (f32)ex[2]);
 
-    // 选中的单元单独一份高亮几何，画在高亮色上
-    dev_.destroy_geometry(slice_sel_geom_);
-    if (cell_sel_.size() > 0) {
-        std::vector<u32> sidx;
-        for (u32 j = 0; j < n2; ++j) {
-            for (u32 i = 0; i < n1; ++i) {
-                u32 ci[3];
-                ci[axis] = layer;
-                ci[a1] = i;
-                ci[a2] = j;
-                const u64 cell = ((u64)ci[2] * h.dim[1] + ci[1]) * h.dim[0] + ci[0];
-                if (cell >= cell_sel_.size() || !cell_sel_.test(cell)) continue;
-                const u32 v00 = j * (n1 + 1) + i;
-                const u32 v10 = v00 + 1;
-                const u32 v01 = v00 + (n1 + 1);
-                const u32 v11 = v01 + 1;
-                sidx.push_back(v00); sidx.push_back(v10); sidx.push_back(v11);
-                sidx.push_back(v00); sidx.push_back(v11); sidx.push_back(v01);
-            }
-        }
-        if (!sidx.empty()) {
-            if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
-                                             sidx.data(), (u64)sidx.size() * 4,
-                                             GL_UNSIGNED_INT, slice_sel_geom_) == kOk) {
-                slice_sel_geom_.origin = slice_geom_.origin;
-                slice_sel_geom_.extent = slice_geom_.extent;
-            }
-        }
-    }
+    rebuild_slice_aux_geometry();
     std::fprintf(stderr, "[slice] axis=%u layer=%u quads=%u verts=%u\n",
                  axis, layer, n1 * n2, nv);
 }
@@ -1855,8 +2375,12 @@ void ViewerWidget::rebuild_slice() {
 // 任意方向：逐单元与平面求交，得到 3~6 边形再扇形三角化。
 // 用“单元中心到平面的距离 > 半对角线”先剔除，绝大多数单元不进内层。
 void ViewerWidget::rebuild_slice_any() {
-    dev_.destroy_geometry(slice_geom_);
+    dev_.destroy_geometry(slice_edge_geom_);
     dev_.destroy_geometry(slice_sel_geom_);
+    slice_tri_cell_.clear();
+    slice_poly_begin_.clear();
+    slice_poly_count_.clear();
+    slice_poly_cell_.clear();
     slice_n1_ = slice_n2_ = 0;
     if (!slice_on_ || !slice_available()) return;
 
@@ -1892,18 +2416,12 @@ void ViewerWidget::rebuild_slice_any() {
     std::vector<u32> idx;
     f64 tmp[18];
 
-    // 场值：切面上的每个多边形取它所在单元的标量
-    const float* fval = 0;
-    u64 fcount = 0;
-    for (u32 fi = 0; fi < pack_.field_count(); ++fi) {
-        const FieldRecord* f = pack_.field(fi);
-        if (f && f->type == kFieldScalar && f->assoc == kAssocCell && f->comps == 1) {
-            fval = (const float*)pack_.field_data(fi);
-            fcount = f->count;
-            break;
-        }
-    }
-    const f64 fspan = (field_max_ > field_min_) ? ((f64)field_max_ - (f64)field_min_) : 1.0;
+    // 场值：使用活跃变量（单元场按单元号；节点场取八个角点平均）
+    const bool has_field = (active_field_ >= 0 && active_field_ < (int)fields_.size());
+    const bool cell_field = has_field && fields_[(size_t)active_field_].assoc == kAssocCell;
+    const bool node_field = has_field && fields_[(size_t)active_field_].assoc == kAssocNode;
+    const u32 nx1 = h.dim[0] + 1;
+    const u32 ny1 = h.dim[1] + 1;
 
     f64 cur_sv = 0.0;
 
@@ -1929,15 +2447,23 @@ void ViewerWidget::rebuild_slice_any() {
         const f64 cz = org[2] + ((f64)k + 0.5) * cs;
         if (std::fabs(n[0] * cx + n[1] * cy + n[2] * cz - d) > half) continue;
 
+        const u64 cell_id = ((u64)k * h.dim[1] + j) * h.dim[0] + i;
         cur_sv = 0.0;
-        if (fval && fcount) {
-            const u64 cell = ((u64)k * h.dim[1] + j) * h.dim[0] + i;
-            if (cell < fcount) {
-                f64 t = ((f64)fval[cell] - (f64)field_min_) / fspan;
-                if (t < 0.0) t = 0.0;
-                if (t > 1.0) t = 1.0;
-                cur_sv = t;
+        if (cell_field) {
+            const float t = field_t_for_cell(cell_id);
+            if (t >= 0.0f) cur_sv = (f64)t;
+        } else if (node_field) {
+            float sum = 0.0f;
+            int cnt = 0;
+            for (int c = 0; c < 8; ++c) {
+                const u32 ii = i + (u32)(c & 1);
+                const u32 jj = j + (u32)((c >> 1) & 1);
+                const u32 kk = k + (u32)((c >> 2) & 1);
+                const u64 node = ((u64)kk * ny1 + (u64)jj) * nx1 + (u64)ii;
+                const float t = field_t_for_node(node);
+                if (t >= 0.0f) { sum += t; ++cnt; }
             }
+            if (cnt > 0) cur_sv = (f64)(sum / (float)cnt);
         }
 
         f64 dist[8];
@@ -1991,9 +2517,13 @@ void ViewerWidget::rebuild_slice_any() {
                 idx.push_back(base_id);
                 idx.push_back(prev_id);
                 idx.push_back(id);
+                slice_tri_cell_.push_back((u32)cell_id);
                 prev_id = id;
             }
         }
+        slice_poly_begin_.push_back(base_id);
+        slice_poly_count_.push_back(np);
+        slice_poly_cell_.push_back((u32)cell_id);
         ++quads;
     }
 
@@ -2004,8 +2534,324 @@ void ViewerWidget::rebuild_slice_any() {
         return;
     slice_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
     slice_geom_.extent = Vec3f((f32)exs[0], (f32)exs[1], (f32)exs[2]);
+    rebuild_slice_aux_geometry();
     std::fprintf(stderr, "[slice-any] n=(%.2f,%.2f,%.2f) d=%.3f faces=%u\n",
                  n[0], n[1], n[2], d, quads);
+}
+
+// ---------------------------------------------------------------------------
+// 靠块内单元拓扑切片。均匀结构网格能靠 header 参数隐式生成，弯曲结构网格与
+// 非结构网格没有这条路，只能逐单元求截面。
+//
+// 每个单元：把平面与「所有节点对的连线」求交，交点全落在截面凸包内，
+// 投影到平面后取二维凸包再扇形三角化。这样不必知道单元是四面体、六面体
+// 还是多面体，也不需要存每个单元的边表；凸包会自动丢掉内部的对角线交点。
+// ---------------------------------------------------------------------------
+void ViewerWidget::rebuild_slice_topo(bool any_plane) {
+    dev_.destroy_geometry(slice_geom_);
+    dev_.destroy_geometry(slice_edge_geom_);
+    dev_.destroy_geometry(slice_sel_geom_);
+    slice_tri_cell_.clear();
+    slice_poly_begin_.clear();
+    slice_poly_count_.clear();
+    slice_poly_cell_.clear();
+    slice_n1_ = slice_n2_ = 0;
+    if (!slice_on_) return;
+
+    f64 n[3] = { 0.0, 0.0, 1.0 };
+    f64 d = 0.0;
+    if (any_plane) {
+        n[0] = plane_n_[0]; n[1] = plane_n_[1]; n[2] = plane_n_[2];
+        const f64 nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (nl < 1e-9) return;
+        n[0] /= nl; n[1] /= nl; n[2] /= nl;
+        d = plane_d_;
+    } else {
+        const int axis = (slice_axis_ < 0) ? 0 : (slice_axis_ > 2 ? 2 : slice_axis_);
+        n[0] = n[1] = n[2] = 0.0;
+        n[axis] = 1.0;
+        const f64 lo = (&scene_box_.mn.x)[axis];
+        const f64 hi = (&scene_box_.mx.x)[axis];
+        d = lo + (hi - lo) * (f64)slice_pos_;
+    }
+
+    const Vec3d mn = scene_box_.mn;
+    const Vec3d ex = scene_box_.extent();
+    f64 exs[3] = { ex.x, ex.y, ex.z };
+    for (int t = 0; t < 3; ++t) if (exs[t] < 1e-9) exs[t] = 1e-9;
+
+    // 平面内正交基
+    f64 u[3];
+    if (std::fabs(n[0]) < 0.9) { u[0] = 0.0; u[1] = -n[2]; u[2] = n[1]; }
+    else { u[0] = n[2]; u[1] = 0.0; u[2] = -n[0]; }
+    const f64 ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (ul < 1e-9) return;
+    u[0] /= ul; u[1] /= ul; u[2] /= ul;
+    const f64 w[3] = { n[1] * u[2] - n[2] * u[1],
+                       n[2] * u[0] - n[0] * u[2],
+                       n[0] * u[1] - n[1] * u[0] };
+
+    const bool has_field = (active_field_ >= 0 && active_field_ < (int)fields_.size());
+    const bool cell_field = has_field && fields_[(size_t)active_field_].assoc == kAssocCell;
+    const bool node_field = has_field && fields_[(size_t)active_field_].assoc == kAssocNode;
+
+    std::vector<u16> verts;
+    std::vector<u32> idx;
+    std::vector<f64> P;
+    std::vector<f64> dist;
+    std::vector<f64> hit;
+    std::vector<u32> ord, hull;
+    struct P2 { f64 x, y; };
+    std::vector<P2> pts;
+    f64 cur_sv = 0.0;
+    u32 polys = 0;
+
+    auto push_pt = [&](f64 x, f64 y, f64 z) -> u32 {
+        const u32 id = (u32)(verts.size() / 4);
+        f64 t;
+        t = (x - mn.x) / exs[0]; t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        verts.push_back((u16)(t * 65535.0 + 0.5));
+        t = (y - mn.y) / exs[1]; t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        verts.push_back((u16)(t * 65535.0 + 0.5));
+        t = (z - mn.z) / exs[2]; t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        verts.push_back((u16)(t * 65535.0 + 0.5));
+        verts.push_back((u16)(cur_sv * 65535.0 + 0.5));
+        return id;
+    };
+
+    const f64 eps2 = 1e-12 * (exs[0] * exs[0] + exs[1] * exs[1] + exs[2] * exs[2]);
+    const u32 nb = (u32)geoms_.size();
+
+    for (u32 b = 0; b < nb; ++b) {
+        const CellTopoAux* th = 0;
+        const BlockRecord* rec = 0;
+        const u16* pos = 0;
+        const u32* coff = 0;
+        const u32* cnode = 0;
+        const u32* cglob = 0;
+        const u32* nglob = 0;
+        if (!cell_topology(b, &th, &rec, &pos, &coff, &cnode, &cglob, &nglob)) continue;
+
+        // 块包围盒预筛：八个角点同号就不碰
+        {
+            f64 dmin = 1e300, dmax = -1e300;
+            for (int c = 0; c < 8; ++c) {
+                f64 p[3];
+                p[0] = (c & 1) ? rec->bbox[3] : rec->bbox[0];
+                p[1] = (c & 2) ? rec->bbox[4] : rec->bbox[1];
+                p[2] = (c & 4) ? rec->bbox[5] : rec->bbox[2];
+                const f64 dd = n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - d;
+                if (dd < dmin) dmin = dd;
+                if (dd > dmax) dmax = dd;
+            }
+            if (dmin > 0.0 || dmax < 0.0) continue;
+        }
+
+        const f64 ox = rec->origin[0], oy = rec->origin[1], oz = rec->origin[2];
+        const f64 sx = rec->scale[0], sy = rec->scale[1], sz = rec->scale[2];
+
+        for (u32 c = 0; c < th->ncell; ++c) {
+            const u32 b0 = coff[c];
+            const u32 e0 = coff[c + 1];
+            const u32 npe = (e0 > b0) ? (e0 - b0) : 0;
+            if (npe < 3 || npe > 32) continue;
+
+            P.resize((size_t)npe * 3);
+            dist.resize(npe);
+            f64 cmin = 1e300, cmax = -1e300;
+            bool bad = false;
+            for (u32 k = 0; k < npe; ++k) {
+                const u32 ln = cnode[b0 + k];
+                if (ln >= th->nnode) { bad = true; break; }
+                const f64 px = ox + (f64)pos[(size_t)ln * 3 + 0] * sx;
+                const f64 py = oy + (f64)pos[(size_t)ln * 3 + 1] * sy;
+                const f64 pz = oz + (f64)pos[(size_t)ln * 3 + 2] * sz;
+                P[(size_t)k * 3 + 0] = px;
+                P[(size_t)k * 3 + 1] = py;
+                P[(size_t)k * 3 + 2] = pz;
+                const f64 dd = n[0] * px + n[1] * py + n[2] * pz - d;
+                dist[k] = dd;
+                if (dd < cmin) cmin = dd;
+                if (dd > cmax) cmax = dd;
+            }
+            if (bad) continue;
+            if (cmin > 0.0 || cmax < 0.0) continue;
+
+            // 所有异号节点对的连线与平面的交点；去重
+            hit.clear();
+            for (u32 a = 0; a < npe; ++a) {
+                for (u32 bb = a + 1; bb < npe; ++bb) {
+                    if ((dist[a] < 0.0) == (dist[bb] < 0.0)) continue;
+                    const f64 t = dist[a] / (dist[a] - dist[bb]);
+                    const f64 x = P[(size_t)a * 3 + 0] + (P[(size_t)bb * 3 + 0] - P[(size_t)a * 3 + 0]) * t;
+                    const f64 y = P[(size_t)a * 3 + 1] + (P[(size_t)bb * 3 + 1] - P[(size_t)a * 3 + 1]) * t;
+                    const f64 z = P[(size_t)a * 3 + 2] + (P[(size_t)bb * 3 + 2] - P[(size_t)a * 3 + 2]) * t;
+                    bool dup = false;
+                    for (size_t q = 0; q + 2 < hit.size(); q += 3) {
+                        const f64 dx = hit[q] - x, dy = hit[q + 1] - y, dz = hit[q + 2] - z;
+                        if (dx * dx + dy * dy + dz * dz <= eps2) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    hit.push_back(x); hit.push_back(y); hit.push_back(z);
+                }
+            }
+            const size_t np = hit.size() / 3;
+            if (np < 3) continue;
+
+            // 投影到平面二维，取凸包
+            pts.resize(np);
+            ord.resize(np);
+            for (size_t q = 0; q < np; ++q) {
+                const f64 px = hit[q * 3], py = hit[q * 3 + 1], pz = hit[q * 3 + 2];
+                pts[q].x = px * u[0] + py * u[1] + pz * u[2];
+                pts[q].y = px * w[0] + py * w[1] + pz * w[2];
+                ord[q] = (u32)q;
+            }
+            std::sort(ord.begin(), ord.end(), [&](u32 a, u32 bb) {
+                if (pts[a].x != pts[bb].x) return pts[a].x < pts[bb].x;
+                return pts[a].y < pts[bb].y;
+            });
+            // 共线阈值：面积量级，坐标是世界尺度（投影后），1e-12 足够滤掉数值噪声，
+            // 又不至于把真实的尖角削掉。不滤的话截面边上会多出一堆冗余顶点。
+            const f64 kCollinear = 1e-12;
+            hull.assign(np * 2 + 2, 0);
+            size_t kk = 0;
+            for (size_t q = 0; q < np; ++q) {
+                while (kk >= 2) {
+                    const P2& o = pts[hull[kk - 2]];
+                    const P2& a2 = pts[hull[kk - 1]];
+                    const P2& b2 = pts[ord[q]];
+                    const f64 cr = (a2.x - o.x) * (b2.y - o.y) - (a2.y - o.y) * (b2.x - o.x);
+                    if (cr > kCollinear) break;
+                    --kk;
+                }
+                hull[kk++] = ord[q];
+            }
+            const size_t lower_done = kk + 1;
+            for (size_t q = np - 1; q-- > 0; ) {
+                while (kk >= lower_done) {
+                    const P2& o = pts[hull[kk - 2]];
+                    const P2& a2 = pts[hull[kk - 1]];
+                    const P2& b2 = pts[ord[q]];
+                    const f64 cr = (a2.x - o.x) * (b2.y - o.y) - (a2.y - o.y) * (b2.x - o.x);
+                    if (cr > kCollinear) break;
+                    --kk;
+                }
+                hull[kk++] = ord[q];
+            }
+            if (kk < 4) continue;         // 至少 3 个不同点（末位与首位重复）
+            hull.resize(kk - 1);
+
+            // 标量：单元场直接取；节点场取单元各节点平均
+            cur_sv = 0.0;
+            if (cell_field) {
+                const float t = field_t_for_cell(cglob[c]);
+                if (t >= 0.0f) cur_sv = (f64)t;
+            } else if (node_field && nglob) {
+                float sum = 0.0f;
+                int cnt = 0;
+                for (u32 k = 0; k < npe; ++k) {
+                    const u32 ln = cnode[b0 + k];
+                    if (ln >= th->nnode) continue;
+                    const float t = field_t_for_node(nglob[ln]);
+                    if (t >= 0.0f) { sum += t; ++cnt; }
+                }
+                if (cnt > 0) cur_sv = (f64)(sum / (float)cnt);
+            }
+
+            const u32 base_id = push_pt(hit[hull[0] * 3], hit[hull[0] * 3 + 1], hit[hull[0] * 3 + 2]);
+            u32 prev_id = 0;
+            for (size_t q = 1; q < hull.size(); ++q) {
+                const u32 id = push_pt(hit[hull[q] * 3], hit[hull[q] * 3 + 1], hit[hull[q] * 3 + 2]);
+                if (q == 1) { prev_id = id; continue; }
+                idx.push_back(base_id);
+                idx.push_back(prev_id);
+                idx.push_back(id);
+                slice_tri_cell_.push_back(cglob[c]);
+                prev_id = id;
+            }
+            slice_poly_begin_.push_back(base_id);
+            slice_poly_count_.push_back((u32)hull.size());
+            slice_poly_cell_.push_back(cglob[c]);
+            ++polys;
+        }
+    }
+
+    if (idx.empty()) {
+        std::fprintf(stderr, "[slice-topo] 平面上没有单元\n");
+        return;
+    }
+    if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                     idx.data(), (u64)idx.size() * 4,
+                                     GL_UNSIGNED_INT, slice_geom_) != kOk)
+        return;
+    slice_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
+    slice_geom_.extent = Vec3f((f32)exs[0], (f32)exs[1], (f32)exs[2]);
+    rebuild_slice_aux_geometry();
+    std::fprintf(stderr, "[slice-topo] n=(%.2f,%.2f,%.2f) d=%.3f cells=%u verts=%u\n",
+                 n[0], n[1], n[2], d, polys, (unsigned)(verts.size() / 4));
+}
+
+// ---------------------------------------------------------------------------
+// 切片的辅助几何：单元棱 + 选中单元高亮。
+// 三条切片路径（轴向、任意方向、单元拓扑）都会填好同一套截面表：
+//   slice_tri_cell_   每个三角形属于哪个全局单元（拾取用）
+//   slice_poly_*      每个截面多边形的顶点起点/点数/单元号（棱与高亮用）
+// 这里只读表，不再关心截面是哪种方式生成的。
+// ---------------------------------------------------------------------------
+void ViewerWidget::rebuild_slice_aux_geometry() {
+    if (!gl_ok_) return;
+    dev_.destroy_geometry(slice_edge_geom_);
+    dev_.destroy_geometry(slice_sel_geom_);
+    if (slice_poly_cell_.empty() || slice_geom_.vao == 0) return;
+
+    // 单元棱：截面多边形的边界。与切片共用顶点缓冲，显存里只有一份顶点。
+    if (opt_.slice_cell_edges) {
+        std::vector<u32> eidx;
+        eidx.reserve(slice_poly_cell_.size() * 8);
+        for (size_t i = 0; i < slice_poly_cell_.size(); ++i) {
+            const u32 b = slice_poly_begin_[i];
+            const u32 n = slice_poly_count_[i];
+            if (n < 2) continue;
+            for (u32 k = 0; k < n; ++k) {
+                eidx.push_back(b + k);
+                eidx.push_back(b + (k + 1) % n);
+            }
+        }
+        if (!eidx.empty() &&
+            dev_.create_geometry_shared(slice_geom_, eidx.data(), (u64)eidx.size() * 4,
+                                        GL_UNSIGNED_INT, slice_edge_geom_) == kOk) {
+            slice_edge_geom_.origin = slice_geom_.origin;
+            slice_edge_geom_.extent = slice_geom_.extent;
+        }
+    }
+
+    // 选中单元：把对应多边形重新三角化，盖上高亮色
+    if (cell_sel_.size() == 0) return;
+    std::vector<u32> sidx;
+    sidx.reserve(slice_poly_cell_.size() * 6);
+    for (size_t i = 0; i < slice_poly_cell_.size(); ++i) {
+        const u32 cell = slice_poly_cell_[i];
+        if (cell >= cell_sel_.size() || !cell_sel_.test(cell)) continue;
+        const u32 b = slice_poly_begin_[i];
+        const u32 n = slice_poly_count_[i];
+        for (u32 k = 1; k + 1 < n; ++k) {
+            sidx.push_back(b);
+            sidx.push_back(b + k);
+            sidx.push_back(b + k + 1);
+        }
+    }
+    if (sidx.empty()) return;
+    if (dev_.create_geometry_shared(slice_geom_, sidx.data(), (u64)sidx.size() * 4,
+                                    GL_UNSIGNED_INT, slice_sel_geom_) == kOk) {
+        slice_sel_geom_.origin = slice_geom_.origin;
+        slice_sel_geom_.extent = slice_geom_.extent;
+    }
+}
+
+u32 ViewerWidget::slice_cell_of_tri(u32 prim) const {
+    if (prim < slice_tri_cell_.size()) return slice_tri_cell_[prim];
+    return 0xFFFFFFFFu;
 }
 
 void ViewerWidget::paintGL() {
@@ -2188,11 +3034,34 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                 for (size_t fi = 0; fi < g.faces.size(); ++fi) {
                     const FaceGroup& fg = g.faces[fi];
                     int fl = lod;
+                    // 三角形→单元表只对 L0 建，开云图时锁到 L0，避免查到错的单元
+                    if (opt_.colormap && field_source_ == 1 && fg.h[0].vao) fl = 0;
                     while (fl > 0 && fg.h[fl].vao == 0) --fl;
                     if (!fg.h[fl].vao) continue;
                     if (!ent_visible(fg.ent)) continue;
 
                     DrawStyle st = faceSt;
+                    if (opt_.colormap && field_source_ != 0 &&
+                        active_field_ >= 0 && active_field_ < (int)field_tbo_.size() &&
+                        field_tbo_[(size_t)active_field_].tbo.valid()) {
+                        st.field_source = field_source_;
+                        st.field_tex = field_tbo_[(size_t)active_field_].tbo.tex;
+                        st.field_lo = field_min_;
+                        st.field_span = field_max_ - field_min_;
+                        if (field_source_ == 1) {
+                            const u32 rec = (fl < 3) ? fg.rec[fl] : 0xFFFFFFFFu;
+                            if (rec < cell_tri_base_.size() &&
+                                cell_tri_base_[rec] != 0xFFFFFFFFu) {
+                                st.cell_tex = cell_tri_tbo_.tex;
+                                st.cell_base = cell_tri_base_[rec];
+                            } else {
+                                st.field_source = 0;   // 这条记录没表，退回顶点标量
+                            }
+                        } else {
+                            st.node_tex = node_map_tbo_.tex;
+                            st.node_base = (b < node_map_base_.size()) ? node_map_base_[b] : 0;
+                        }
+                    }
                     st.wire_tri = wire_faces;
                     // 默认双面：绕序不统一时剔除会整块消失（实测见 cull_faces_ 注释）
                     st.no_cull = !cull_faces_;
@@ -2296,6 +3165,16 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
         st.color[0] = 0.80f; st.color[1] = 0.80f; st.color[2] = 0.82f; st.color[3] = 1.0f;
         st.alpha = 1.0f;
         dev_.draw_styled(slice_geom_, kPrimTriangles, st);
+    }
+
+    // 切片上的单元棱：画在切片面之后，深度相等靠 lines 的 GL_LEQUAL 盖上去
+    if (slice_on_ && slice_edge_geom_.vao) {
+        DrawStyle st;
+        st.shade = kShadeFlat;
+        st.scalar_mode = 0;
+        st.color[0] = 0.10f; st.color[1] = 0.13f; st.color[2] = 0.18f; st.color[3] = 1.0f;
+        st.line_width = 1.0f;
+        dev_.draw_styled(slice_edge_geom_, kPrimLines, st);
     }
 
     // 切片上被选中的单元：高亮色盖一层
@@ -2684,32 +3563,38 @@ bool ViewerWidget::pick_gpu(int px, int py, PickResult* out) {
 
     if (!got || !out) return got;
 
-    // 切片面的块号是保留值 0xFFF，面序号反推单元号
+    // 切片面的块号是保留值 0xFFF，三角形号查截面表得到所属单元
     if (hit.block == kPickSliceBlock) {
-        const u32 quad = hit.prim / 2;
-        if (slice_n1_ > 0 && slice_n2_ > 0 && quad < slice_n1_ * slice_n2_) {
-            const u32 i = quad % slice_n1_;
-            const u32 j = quad / slice_n1_;
-            const FileHeader& h = pack_.header();
-            u32 ci[3];
-            ci[(u32)slice_axis_] = slice_layer_;
-            ci[((u32)slice_axis_ + 1) % 3] = i;
-            ci[((u32)slice_axis_ + 2) % 3] = j;
-            if (ci[0] < h.dim[0] && ci[1] < h.dim[1] && ci[2] < h.dim[2]) {
-                PickResult rr;
-                rr.hit = true;
-                rr.kind = kPickCell;
-                rr.block_id = 0xFFFFFFFFu;
-                rr.prim = quad;
-                rr.face_nv = 4;
-                rr.cell_id = (ci[2] * h.dim[1] + ci[1]) * h.dim[0] + ci[0];
-                const double zn = (double)znear_, zf = (double)zfar_;
-                const double zndc = (double)hit.depth * 2.0 - 1.0;
-                const double denom = zf + zn - zndc * (zf - zn);
-                rr.t = (denom > 1e-12) ? (2.0 * zn * zf) / denom : 1e9;
-                if (out) *out = rr;
-                return true;
+        u32 cell = slice_cell_of_tri(hit.prim);
+        if (cell == 0xFFFFFFFFu) {
+            // 旧包/旧路径的回退：结构化轴向切片按 n1×n2 格反推
+            const u32 quad = hit.prim / 2;
+            if (slice_n1_ > 0 && slice_n2_ > 0 && quad < slice_n1_ * slice_n2_) {
+                const u32 i = quad % slice_n1_;
+                const u32 j = quad / slice_n1_;
+                const FileHeader& h = pack_.header();
+                u32 ci[3];
+                ci[(u32)slice_axis_] = slice_layer_;
+                ci[((u32)slice_axis_ + 1) % 3] = i;
+                ci[((u32)slice_axis_ + 2) % 3] = j;
+                if (ci[0] < h.dim[0] && ci[1] < h.dim[1] && ci[2] < h.dim[2])
+                    cell = (ci[2] * h.dim[1] + ci[1]) * h.dim[0] + ci[0];
             }
+        }
+        if (cell != 0xFFFFFFFFu) {
+            PickResult rr;
+            rr.hit = true;
+            rr.kind = kPickCell;
+            rr.block_id = 0xFFFFFFFFu;
+            rr.prim = hit.prim;
+            rr.face_nv = 0;
+            rr.cell_id = cell;
+            const double zn = (double)znear_, zf = (double)zfar_;
+            const double zndc = (double)hit.depth * 2.0 - 1.0;
+            const double denom = zf + zn - zndc * (zf - zn);
+            rr.t = (denom > 1e-12) ? (2.0 * zn * zf) / denom : 1e9;
+            if (out) *out = rr;
+            return true;
         }
     }
 
@@ -2804,11 +3689,23 @@ void ViewerWidget::update_hover(int px, int py) {
     PickResult r;
     pick_at(px, py, &r);
     const bool changed = (r.hit != hover_.hit) || (r.entity_id != hover_.entity_id)
-                      || (r.block_id != hover_.block_id) || (r.kind != hover_.kind);
+                      || (r.block_id != hover_.block_id) || (r.kind != hover_.kind)
+                      || (r.cell_id != hover_.cell_id);
     hover_ = r;
 
     QString text;
     if (r.hit) {
+        if (r.kind == kPickCell && r.block_id == 0xFFFFFFFFu) {
+            // 切片上的单元：报单元号，顺手给出当前变量的值
+            text = QString::fromUtf8("切片单元 %1").arg(r.cell_id);
+            const float t = field_t_for_cell(r.cell_id);
+            if (t >= 0.0f && field_valid_) {
+                const double v = (double)field_min_
+                               + (double)t * ((double)field_max_ - (double)field_min_);
+                text += QString::fromUtf8("  %1=%2")
+                            .arg(field_name_).arg(v, 0, 'g', 5);
+            }
+        } else {
         const char* kind = pick_kind_name(r.kind);
         const EntityRecord* e = (r.entity_id < pack_.entity_count())
                                 ? pack_.entity(r.entity_id) : 0;
@@ -2839,6 +3736,7 @@ void ViewerWidget::update_hover(int px, int py) {
         } else {
             text += QString::fromUtf8("  块=%1").arg(r.block_id);
         }
+        }
     } else {
         text = QString::fromUtf8("无对象");
     }
@@ -2858,6 +3756,7 @@ int ViewerWidget::box_select(int x0, int y0, int x1, int y1) {
     if (y0 > y1) std::swap(y0, y1);
 
     std::vector<u32> ents;
+    std::vector<u32> slice_cells;
     if (begin_id_pass()) {
         std::vector<u32> ids;
         const int dpr = devicePixelRatio();
@@ -2871,6 +3770,13 @@ int ViewerWidget::box_select(int x0, int y0, int x1, int y1) {
             u32 blk = code;
             u32 bcg = 0xFFFFFFFFu;
             if (pick_bc_encode_) { blk = code / kPickGroupsPerBlock; bcg = code % kPickGroupsPerBlock; }
+            // 切片面：三角形号查截面表，收集单元号。
+            // 注意先判保留块号，再做 BC 解码（0xFFF 会被解码成普通块号）。
+            if (code == kPickSliceBlock) {
+                const u32 cell = slice_cell_of_tri(id & 0x3FFFFu);
+                if (cell != 0xFFFFFFFFu) slice_cells.push_back(cell);
+                continue;
+            }
             if (blk >= geoms_.size()) continue;
             u32 e = 0xFFFFFFFFu;
             if (kind == kPickGeomFace) {
@@ -2886,6 +3792,23 @@ int ViewerWidget::box_select(int x0, int y0, int x1, int y1) {
         }
         std::sort(ents.begin(), ents.end());
         ents.erase(std::unique(ents.begin(), ents.end()), ents.end());
+    }
+
+    if (!slice_cells.empty()) {
+        const mvw::u64 ncell = pack_.header().cell_count;
+        if (ncell && cell_sel_.size() != ncell) cell_sel_.reset(ncell);
+        std::sort(slice_cells.begin(), slice_cells.end());
+        slice_cells.erase(std::unique(slice_cells.begin(), slice_cells.end()), slice_cells.end());
+        for (size_t i = 0; i < slice_cells.size(); ++i)
+            cell_sel_.set(slice_cells[i], true);
+        if (gl_ok_) {
+            makeCurrent();
+            rebuild_slice_aux_geometry();
+            doneCurrent();
+        }
+        emit selection_changed((int)cell_sel_.count());
+        update();
+        return (int)slice_cells.size();
     }
 
     if (!ents.empty()) {
@@ -3270,6 +4193,23 @@ void ViewerWidget::mouseReleaseEvent(QMouseEvent* e) {
         // 单击拾取：Ctrl 加选，Shift 减选
         PickResult r;
         if (pick_at(e->pos().x(), e->pos().y(), &r) && r.hit) {
+            // 切片上的单元是“临时数据”，不进实体选择集，走单元选择集
+            if (r.kind == kPickCell && r.block_id == 0xFFFFFFFFu) {
+                const mvw::u64 ncell = pack_.header().cell_count;
+                if (ncell && cell_sel_.size() != ncell) cell_sel_.reset(ncell);
+                if (cell_sel_.size() > r.cell_id) {
+                    const bool on = !cell_sel_.test(r.cell_id);
+                    cell_sel_.set(r.cell_id, on);
+                    if (gl_ok_) {
+                        makeCurrent();
+                        rebuild_slice_aux_geometry();
+                        doneCurrent();
+                    }
+                    emit selection_changed((int)cell_sel_.count());
+                    update();
+                }
+                return;
+            }
             const unsigned id = (unsigned)r.entity_id;
             if (e->modifiers() & Qt::ShiftModifier) {
                 selected_.remove(id);

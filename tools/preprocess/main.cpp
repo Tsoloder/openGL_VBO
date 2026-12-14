@@ -804,6 +804,30 @@ int main(int argc, char** argv) {
             std::printf("场写入失败: %s\n", status_name(st));
             return 1;
         }
+
+        // 第二条场：把压力按单元序反向。用途是变量切换的 A/B 基准，
+        // 有了两个变量才能量出“换纹理”与“重烘顶点”的差距。
+        {
+            std::vector<f32> temp(f32v.size());
+            const float lo = 300.0f, hi = 900.0f;
+            for (size_t k = 0; k < f32v.size(); ++k) {
+                const float t = f32v.size() > 1
+                    ? (float)((double)k / (double)(f32v.size() - 1)) : 0.0f;
+                temp[k] = lo + (hi - lo) * t;
+            }
+            FieldRecord tr2;
+            std::memset(&tr2, 0, sizeof(tr2));
+            std::strncpy(tr2.name, "temperature", sizeof(tr2.name) - 1);
+            tr2.assoc = kAssocCell;
+            tr2.type  = kFieldScalar;
+            tr2.comps = 1;
+            tr2.count = (u64)temp.size();
+            st = w.add_field(tr2, temp.data(), (u64)temp.size() * sizeof(f32));
+            if (st != kOk) {
+                std::printf("温度场写入失败: %s\n", status_name(st));
+                return 1;
+            }
+        }
     }
 
     // ---- 落盘 ----

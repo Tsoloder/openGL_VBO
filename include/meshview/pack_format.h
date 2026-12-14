@@ -24,7 +24,7 @@
 namespace mvw {
 
 static const char kPackMagic[8] = { 'M','V','B','O','P','A','C','K' };
-static const u32  kPackVersion  = 9;
+static const u32  kPackVersion  = 10;
 
 static const u32 kAlignBytes    = 4096;
 static const u32 kNoEntity      = 0xFFFFFFFFu;
@@ -43,7 +43,11 @@ enum GeomKind {
     // 内部面：单元之间的共用面（体网格内部）。与 kGeomFace 的区别只在语义：
     // 边界面用于看外形，内部面用于“体网格全部面展开”这种亿级图元场景。
     // 两者在包里的结构完全一样（顶点 + 三角形索引）。
-    kGeomFaceInner = 3
+    kGeomFaceInner = 3,
+    // v10：块内单元拓扑。不参与绘制，只给切片/体内查询用。
+    // 顶点区是块内全部节点坐标（u16 x3，6 字节一个，靠 origin/scale 还原），
+    // 附加区是 CellTopoAux（单元 → 局部节点号 + 全局单元号）。
+    kGeomCellTopo = 4
 };
 
 // 实体类型
@@ -150,9 +154,10 @@ inline f32 dequantize_pos(u16 q, f64 origin, f32 scale) {
 // v7：面记录的附加区变成拓扑表。一个面由若干四边形组成，每个四边形由四条边
 // 围成，每条边由两个顶点确定——这三层关系就存在这里。
 //
-// 布局（全部相对 aux_offset，头固定 24 字节）：
-//   [TopoAux][u32 quad_cell[nquad]][u16 face_edge[nquad*4]]
+// 布局（全部相对 aux_offset，头是 sizeof(TopoAux)）：
+//   [TopoAux][u32 quad_cell[nquad]][u16 face_edge[nquad*pe]]
 //            [u16 edge_node[nedge*2]][u16 edge_face[nedge*2]]
+//            [u32 cell_nodes[nquad*8]][u32 vertex_node[nvert]]
 //
 // face_edge[i*4+k] 是第 i 个四边形第 k 条边的边号
 // edge_node[e*2+0..1] 是该边的两个局部顶点号
@@ -172,8 +177,32 @@ struct TopoAux {
     // v9：每个面有几条边。结构网格四边形是 4，非结构三角形是 3。
     // 两种网格的拓扑表用同一套布局，读端靠这个值切表。
     u32 face_edges_per;
+    // v10：块内局部顶点 → 全局节点号（u32 × 顶点数），0 表示没有。
+    // 变量切换要用它把任意节点场铺回顶点；只写在块的第一条面记录上。
+    u32 off_vertex_node;
 };
 
 static const u16 kTopoNoFace = 0xFFFFu;
+
+// ---------------------------------------------------------------------------
+// v10：块内单元拓扑。切片、体内线框、单元级查询都靠它，和显示几何分开存。
+//
+// 布局（全部相对 aux_offset，头是 sizeof(CellTopoAux)）：
+//   [CellTopoAux][u32 cell_off[ncell+1]][u32 cell_node[total]]
+//                [u32 cell_global[ncell]][u32 node_global[nnode]]
+//
+// 顶点区（vertex_offset）是 nnode 个 u16 x3 量化坐标，stride 6，
+// 用记录头的 origin/scale 还原。局部节点号是 0..nnode-1。
+// cell_global 是全局单元号，用来查 FieldRecord 里按单元排的值。
+// ---------------------------------------------------------------------------
+struct CellTopoAux {
+    u32 ncell;            // 本块单元数
+    u32 nnode;            // 本块节点数（顶点区条数）
+    u32 off_cell_off;     // u32 × (ncell+1)
+    u32 off_cell_node;    // u32 × total（局部节点号）
+    u32 off_cell_global;  // u32 × ncell
+    u32 off_node_global;  // u32 × nnode（局部节点号 → 全局节点号）
+    u32 max_npe;          // 本块单元最大节点数（切片预筛用）
+};
 
 } // namespace mvw

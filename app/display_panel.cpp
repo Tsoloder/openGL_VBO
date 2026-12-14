@@ -56,6 +56,10 @@ void DisplayPanel::build_ui() {
     cb_axes_   = new QCheckBox(QString::fromUtf8("屏幕坐标系"), gObj);
     cb_entity_color_ = new QCheckBox(QString::fromUtf8("按实体配色"), gObj);
     cb_colormap_     = new QCheckBox(QString::fromUtf8("云图（场值配色）"), gObj);
+    // 变量切换：包里每个标量一条（cell / node 关联都支持）。切换时只重烘
+    // 顶点标量，不重建几何、不重打包。
+    com_field_       = new QComboBox(gObj);
+    com_field_->setToolTip(QString::fromUtf8("云图变量：单元场与节点场都在这里切"));
     cb_poles_        = new QCheckBox(QString::fromUtf8("极性点（短边画圈）"), gObj);
     cb_normals_      = new QCheckBox(QString::fromUtf8("面法向量"), gObj);
     lObj->addWidget(cb_faces_);
@@ -65,6 +69,7 @@ void DisplayPanel::build_ui() {
     lObj->addWidget(cb_axes_);
     lObj->addWidget(cb_entity_color_);
     lObj->addWidget(cb_colormap_);
+    lObj->addWidget(com_field_);
     lObj->addWidget(cb_poles_);
     lObj->addWidget(cb_normals_);
     lay->addWidget(gObj);
@@ -192,17 +197,20 @@ void DisplayPanel::build_ui() {
     });
     QLabel* hint = new QLabel(QString::fromUtf8(
         "面 / 线 / 点走 GPU ID 缓冲，拾到单条线、单个四边形；只勾线时会穿过面拾到线。"
-        "勾「小单元」时，面拾取会反查所属单元号（仅表面层，内部单元要等切片）。"), gPick);
+        "勾「小单元」时可以点选或框选切片上的内部单元。"), gPick);
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#888;");
     lPick->addWidget(hint);
     lay->addWidget(gPick);
 
     // ---- 切片 ----
-    QGroupBox* gSlice = new QGroupBox(QString::fromUtf8("切片（只看结构化网格）"), body);
+    QGroupBox* gSlice = new QGroupBox(QString::fromUtf8("切片（结构 / 非结构网格）"), body);
     QVBoxLayout* lSlice = new QVBoxLayout(gSlice);
     cb_slice_ = new QCheckBox(QString::fromUtf8("开启切片"), gSlice);
     lSlice->addWidget(cb_slice_);
+    cb_slice_edges_ = new QCheckBox(QString::fromUtf8("切片上画单元棱"), gSlice);
+    cb_slice_edges_->setToolTip(QString::fromUtf8("在截面上画出每个单元的多边形边界"));
+    lSlice->addWidget(cb_slice_edges_);
     QFormLayout* lSliceForm = new QFormLayout();
     com_slice_axis_ = new QComboBox(gSlice);
     com_slice_axis_->addItem(QString::fromUtf8("垂直于 X"));
@@ -265,7 +273,8 @@ void DisplayPanel::build_ui() {
     // ---- 连接 ----
     QList<QCheckBox*> allChecks;
     allChecks << cb_faces_ << cb_edges_ << cb_points_ << cb_blocks_
-              << cb_axes_ << cb_entity_color_ << cb_colormap_ << cb_poles_ << cb_normals_ << picks;
+              << cb_axes_ << cb_entity_color_ << cb_colormap_ << cb_poles_ << cb_normals_
+              << cb_slice_edges_ << picks;
     for (int i = 0; i < allChecks.size(); ++i)
         connect(allChecks[i], &QCheckBox::toggled, this, [this](bool) { push_options(); });
 
@@ -277,6 +286,11 @@ void DisplayPanel::build_ui() {
             this, [this](int) { push_options(); });
     connect(com_grad_edge_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) { push_options(); });
+    connect(com_field_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int idx) {
+        if (updating_ || !view_) return;
+        view_->set_active_field(idx);
+    });
     connect(sl_point_size_, &QSlider::valueChanged, this, [this](int) { push_options(); });
     connect(sl_alpha_, &QSlider::valueChanged, this, [this](int) { push_options(); });
     connect(sl_filter_lo_, &QSlider::valueChanged, this, [this](int) { push_options(); });
@@ -358,6 +372,7 @@ void DisplayPanel::pull_options() {
     sl_point_size_->setValue((int)(o.point_size + 0.5f));
     sl_alpha_->setValue((int)(o.face_alpha * 100.0f + 0.5f));
     cb_filter_->setChecked(o.filter_on);
+    cb_slice_edges_->setChecked(o.slice_cell_edges);
     sl_filter_lo_->setValue((int)(o.filter_lo * 100.0f + 0.5f));
     sl_filter_hi_->setValue((int)(o.filter_hi * 100.0f + 0.5f));
     lab_filter_->setText(QString("%1% ~ %2%").arg(sl_filter_lo_->value()).arg(sl_filter_hi_->value()));
@@ -375,6 +390,13 @@ void DisplayPanel::pull_options() {
     double piv[3];
     view_->get_pivot(piv);
     for (int i = 0; i < 3; ++i) sp_pivot_[i]->setValue(piv[i]);
+    // 变量列表随包变化：重建后按当前活跃变量选中
+    if (com_field_) {
+        const int n = view_->field_count();
+        com_field_->clear();
+        for (int i = 0; i < n; ++i) com_field_->addItem(view_->field_name(i));
+        if (n > 0) com_field_->setCurrentIndex(view_->active_field());
+    }
     updating_ = false;
 }
 
@@ -406,6 +428,7 @@ void DisplayPanel::push_options() {
     o.filter_on       = cb_filter_->isChecked();
     o.filter_lo       = (float)sl_filter_lo_->value() / 100.0f;
     o.filter_hi       = (float)sl_filter_hi_->value() / 100.0f;
+    o.slice_cell_edges = cb_slice_edges_->isChecked();
     if (o.filter_hi < o.filter_lo) o.filter_hi = o.filter_lo;
     lab_filter_->setText(QString("%1% ~ %2%").arg(sl_filter_lo_->value()).arg(sl_filter_hi_->value()));
 

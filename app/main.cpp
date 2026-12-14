@@ -27,6 +27,7 @@
 #endif
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <vector>
 #include <functional>
@@ -291,6 +292,38 @@ static void run_pick_test(ViewerWidget* view) {
                 }
             }
         }
+        // 切片上的单元：单独一组，外壳必须关掉（否则 ID 缓冲里先被外壳占住）
+        if (view->slice_enabled()) {
+            DisplayOptions o = view->options();
+            o.pick_mask = kPickCell;
+            o.show_faces = false;
+            o.show_edges = false;
+            o.show_points = false;
+            view->set_options(o);
+            view->reset_view();
+            view->render_once();
+            std::fprintf(stderr, "[pick] --- slice_cell ---\n");
+            const int w = view->width();
+            const int h = view->height();
+            PickResult r;
+            if (view->pick_at(w / 2, h / 2, &r) && r.hit) {
+                std::fprintf(stderr,
+                             "[pick]  (%4d,%4d) kind=%d block=%u prim=%u cell=%u t=%.2f\n",
+                             w / 2, h / 2, r.kind, r.block_id, r.prim, r.cell_id, r.t);
+            } else {
+                std::fprintf(stderr, "[pick]  (%4d,%4d) miss\n", w / 2, h / 2);
+            }
+
+            // 切片单元框选：验证“截面表 → 单元集 → 高亮几何”这条链
+            const int n = view->box_select(w / 2 - 24, h / 2 - 24,
+                                           w / 2 + 24, h / 2 + 24);
+            std::fprintf(stderr, "[pick] --- box_select_slice_cells ---\n");
+            std::fprintf(stderr, "[pick]  hits=%d cell_sel=%llu\n",
+                         n, (unsigned long long)view->cell_selection_count());
+            // 切片 + 单元棱 + 选中高亮三段都应该在临时池里活着
+            view->print_pool_report();
+        }
+
         // 框选（像素级）：中心框一个矩形，看命中多少个实体
         {
             view->clear_selection();
@@ -418,6 +451,15 @@ int main(int argc, char** argv) {
 
     ViewerWidget* view = new ViewerWidget(&win);
     win.setCentralWidget(view);
+
+    // --notbo 要在窗口显示（initializeGL / build_scene）之前生效，
+    // 所以先扫一遍 argv，不能等后面的参数解析循环。
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--notbo") == 0) {
+            view->set_tbo_enabled(false);
+            break;
+        }
+    }
 
     // ---- 实体树 ----
     QDockWidget* dock = new QDockWidget(QString::fromUtf8("实体"), &win);
@@ -668,7 +710,10 @@ int main(int argc, char** argv) {
     int benchFrames = 0;
     bool pickTest = false;
     bool wantColormap = false;
+    QString fieldName;          // --field=名字：切换云图变量
+    int  switchBench = 0;       // --switchbench=N：变量切换耗时
     bool wantSlice = false;
+    bool wantSliceEdges = true;
     bool wantWire = false;
     bool wantPoles = false;
     bool wantNormals = false;
@@ -702,7 +747,11 @@ int main(int argc, char** argv) {
         if (a.startsWith("--bench=")) { benchFrames = a.mid(8).toInt(); continue; }
         if (a == "--picktest") { pickTest = true; continue; }
         if (a == "--colormap") { wantColormap = true; continue; }
+        if (a == "--notbo") { view->set_tbo_enabled(false); continue; }
+        if (a.startsWith("--switchbench=")) { switchBench = a.mid(14).toInt(); continue; }
+        if (a.startsWith("--field=")) { fieldName = a.mid(8); continue; }
         if (a == "--slice") { wantSlice = true; continue; }
+        if (a == "--nosliceedges") { wantSliceEdges = false; continue; }
         if (a == "--wire") { wantWire = true; continue; }
         if (a == "--poles") { wantPoles = true; continue; }
         if (a == "--normals") { wantNormals = true; continue; }
@@ -786,6 +835,41 @@ int main(int argc, char** argv) {
         view->reset_view();          // 确保相机在包加载后的正确距离上
         panel->sync_from_viewer();
     }
+    // 变量切换（命令行验收用）：--field=名字（子串匹配）
+    if (!fieldName.isEmpty()) {
+        for (int i = 0; i < view->field_count(); ++i) {
+            if (view->field_name(i).contains(fieldName)) {
+                view->set_active_field(i);
+                panel->sync_from_viewer();
+                break;
+            }
+        }
+    }
+    if (!wantSliceEdges) {
+        DisplayOptions o = view->options();
+        o.slice_cell_edges = false;
+        view->set_options(o);
+    }
+    // 变量切换耗时：必须等 GL 起来、场景建好之后再量，所以推到事件循环里
+    if (switchBench > 0) {
+        const int n = switchBench;
+        QTimer::singleShot(1500, [view, n]() {
+            const int nf = view->field_count();
+            if (nf > 1) {
+                QElapsedTimer t;
+                t.start();
+                for (int i = 0; i < n; ++i) view->set_active_field(i % nf);
+                const double ms = (double)t.elapsed();
+                std::fprintf(stderr, "[switch] %d 次切换 %.1f ms，平均 %.2f ms（TBO=%s）\n",
+                             n, ms, ms / (double)n,
+                             view->tbo_enabled() ? "on" : "off");
+            } else {
+                std::fprintf(stderr, "[switch] 只有 %d 个变量，跳过\n", nf);
+            }
+            QCoreApplication::quit();
+        });
+    }
+
     if (wantSlice) {
         // 切片在内部，不剖开外壳就看不见
         DisplayOptions o = view->options();

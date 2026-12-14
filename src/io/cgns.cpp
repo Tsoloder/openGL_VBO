@@ -27,6 +27,7 @@ void CgnsMesh::clear() {
     node_scalar_name.clear();
     node_scalar.clear();
     scalar_raw.clear();
+    fields.clear();
     scalar_min = 0.0;
     scalar_max = 1.0;
     for (int i = 0; i < 3; ++i) { dim[i] = 0; grid_origin[i] = 0.0; }
@@ -146,46 +147,79 @@ bool ends_with(const std::string& s, const char* suffix) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// FlowSolution 的节点标量：取第一个长度对得上节点数的（Pressure 优先）。
-// 归一化写在 node_scalar（进顶点），原值写在 scalar_raw（进 FieldRecord）。
+// FlowSolution：把里面每个标量数组都读出来。
+// 关联方式按长度判定：等于节点数是节点场，等于单元数是单元场。
+// 真实 CFD 解多数是 CellCenter，这条以前被“只取节点场”直接丢掉了。
+// 节点场里优先 Pressure 额外烘一份归一化值到顶点，作为默认云图。
 // ---------------------------------------------------------------------------
-static void read_node_scalar(const h5::File& f, const std::string& zroot, u64 npt,
-                             CgnsMesh& out) {
-    const std::string fs = zroot + "/FlowSolution";
-    std::vector<std::string> fs_kids;
-    h5::ObjRef fso;
-    if (!f.find(fs.c_str(), fso)) return;
-    f.children(fso, fs_kids);
-    // 把 Pressure 排到前面
-    for (size_t i = 1; i < fs_kids.size(); ++i) {
-        if (fs_kids[i].find("Pressure") != std::string::npos) {
-            std::string t = fs_kids[0];
-            fs_kids[0] = fs_kids[i];
-            fs_kids[i] = t;
-            break;
+static void read_flow_fields(const h5::File& f, const std::string& zroot,
+                             u64 npt, u64 ncell, CgnsMesh& out) {
+    std::vector<std::string> zone_kids;
+    h5::ObjRef zref;
+    if (!f.find(zroot.c_str(), zref)) return;
+    if (f.children(zref, zone_kids) != kOk) return;
+
+    for (size_t zi = 0; zi < zone_kids.size(); ++zi) {
+        if (zone_kids[zi].compare(0, 12, "FlowSolution") != 0) continue;
+        const std::string fs = zroot + "/" + zone_kids[zi];
+        std::vector<std::string> kids;
+        h5::ObjRef fsref;
+        if (!f.find(fs.c_str(), fsref)) continue;
+        if (f.children(fsref, kids) != kOk) continue;
+
+        // 数据集顺序不定，Pressure 排前面：默认云图优先用它
+        for (size_t i = 1; i < kids.size(); ++i) {
+            if (kids[i].find("Pressure") != std::string::npos) {
+                std::swap(kids[0], kids[i]);
+                break;
+            }
+        }
+
+        for (size_t i = 0; i < kids.size(); ++i) {
+            std::vector<f64> vals;
+            const std::string p = fs + "/" + kids[i];
+            if (read_data_f64(f, p.c_str(), vals) != kOk) continue;
+            u32 assoc = 0xFFFFFFFFu;
+            if (vals.size() == (size_t)npt)      assoc = kAssocNode;
+            else if (vals.size() == (size_t)ncell) assoc = kAssocCell;
+            else continue;                       // 维度对不上（比如单元-节点混合场），不猜
+
+            bool dup = false;
+            for (size_t k = 0; k < out.fields.size(); ++k) {
+                if (out.fields[k].name == kids[i] && out.fields[k].assoc == assoc) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            CgnsField fld;
+            fld.name = kids[i];
+            fld.assoc = assoc;
+            fld.values.resize(vals.size());
+            for (size_t k = 0; k < vals.size(); ++k) fld.values[k] = (f32)vals[k];
+            out.fields.push_back(fld);
         }
     }
-    for (size_t i = 0; i < fs_kids.size(); ++i) {
-        std::vector<f64> vals;
-        const std::string p = fs + "/" + fs_kids[i];
-        if (read_data_f64(f, p.c_str(), vals) != kOk) continue;
-        if (vals.size() != (size_t)npt) continue;   // 只取节点场
-        f64 lo = vals[0], hi = vals[0];
-        for (size_t k = 1; k < vals.size(); ++k) {
-            if (vals[k] < lo) lo = vals[k];
-            if (vals[k] > hi) hi = vals[k];
+
+    // 默认顶点标量：第一个节点场（Pressure 已在 kids 里排到前面）
+    for (size_t i = 0; i < out.fields.size(); ++i) {
+        const CgnsField& fld = out.fields[i];
+        if (fld.assoc != kAssocNode || fld.values.empty()) continue;
+        f64 lo = fld.values[0], hi = fld.values[0];
+        for (size_t k = 1; k < fld.values.size(); ++k) {
+            if (fld.values[k] < lo) lo = fld.values[k];
+            if (fld.values[k] > hi) hi = fld.values[k];
         }
         const f64 span = (hi > lo) ? (hi - lo) : 1.0;
-        out.node_scalar.resize(vals.size());
-        out.scalar_raw.resize(vals.size());
-        for (size_t k = 0; k < vals.size(); ++k) {
-            out.node_scalar[k] = (f32)((vals[k] - lo) / span);
-            out.scalar_raw[k] = (f32)vals[k];
-        }
-        out.node_scalar_name = fs_kids[i];
+        out.node_scalar.resize(fld.values.size());
+        out.scalar_raw.assign(fld.values.begin(), fld.values.end());
+        for (size_t k = 0; k < fld.values.size(); ++k)
+            out.node_scalar[k] = (f32)(((f64)fld.values[k] - lo) / span);
+        out.node_scalar_name = fld.name;
         out.scalar_min = lo;
         out.scalar_max = hi;
-        return;
+        break;
     }
 }
 
@@ -410,7 +444,7 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
     if (out.zone_type == "Structured") {
         const Status ss = read_structured_zone(f, zroot, zdata, out);
         if (ss != kOk) return ss;
-        read_node_scalar(f, zroot, out.node_count(), out);
+        read_flow_fields(f, zroot, out.node_count(), out.cell_count(), out);
         if (opt.verbose) {
             log_info("CGNS: zone=%s type=Structured dim=%ux%ux%u nodes=%llu cells=%llu faces=%llu uniform=%d",
                      out.zone_name.c_str(), out.dim[0], out.dim[1], out.dim[2],
@@ -864,7 +898,7 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
     }
 
     // ---- FlowSolution 标量 ----
-    read_node_scalar(f, zroot, npt, out);
+    read_flow_fields(f, zroot, out.node_count(), out.cell_count(), out);
 
     if (opt.verbose) {
         log_info("CGNS: zone=%s type=%s nodes=%llu cells=%llu faces=%llu",
@@ -923,6 +957,24 @@ static void append_zone(CgnsMesh& dst, const CgnsMesh& src,
         dst.bc_names.push_back(prefix.empty() ? "patch" : prefix);
         for (u64 i = 0; i < src.face_count(); ++i)
             dst.face_bc.push_back(bc_base);
+    }
+
+    // 场：同名同关联的按 Zone 顺序拼接。多 Zone 里有的区没有这个变量时，
+    // 拼出来的长度会对不上总数，read_cgns 末尾会把它丢掉（不假装完整）。
+    for (size_t fi = 0; fi < src.fields.size(); ++fi) {
+        const CgnsField& sf = src.fields[fi];
+        size_t k = 0;
+        for (; k < dst.fields.size(); ++k) {
+            if (dst.fields[k].assoc == sf.assoc && dst.fields[k].name == sf.name) break;
+        }
+        if (k == dst.fields.size()) {
+            CgnsField nf;
+            nf.name = sf.name;
+            nf.assoc = sf.assoc;
+            dst.fields.push_back(nf);
+        }
+        dst.fields[k].values.insert(dst.fields[k].values.end(),
+                                    sf.values.begin(), sf.values.end());
     }
 }
 
@@ -1039,6 +1091,23 @@ Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt) {
     out.zone_name = merged_name;
     if (zones.size() > 1) out.zone_type = "MultiZone";
 
+    // ---- 场长度校验：多 Zone 合并后对不上的（说明有 Zone 缺这个变量）丢掉 ----
+    {
+        std::vector<CgnsField> keep;
+        for (size_t i = 0; i < out.fields.size(); ++i) {
+            const CgnsField& fld = out.fields[i];
+            const u64 want = (fld.assoc == kAssocCell) ? out.cell_count() : out.node_count();
+            if ((u64)fld.values.size() == want) {
+                keep.push_back(fld);
+            } else {
+                log_warn("场 %s 长度 %llu 与总数 %llu 不符，丢弃",
+                         fld.name.c_str(), (unsigned long long)fld.values.size(),
+                         (unsigned long long)want);
+            }
+        }
+        out.fields.swap(keep);
+    }
+
     // ---- 节点场：全局归一化（各 Zone 分头归一化会让色标对不上）----
     if (all_have_scalar && !raw_all.empty() && raw_all.size() == (size_t)out.node_count()) {
         f64 lo = raw_all[0], hi = raw_all[0];
@@ -1057,12 +1126,13 @@ Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt) {
     }
 
     if (opt.verbose) {
-        log_info("CGNS 合计: zones=%d nodes=%llu cells=%llu faces=%llu bcs=%llu field=%s",
+        log_info("CGNS 合计: zones=%d nodes=%llu cells=%llu faces=%llu bcs=%llu fields=%llu default=%s",
                  ok_zones,
                  (unsigned long long)out.node_count(),
                  (unsigned long long)out.cell_count(),
                  (unsigned long long)out.face_count(),
                  (unsigned long long)out.bc_names.size(),
+                 (unsigned long long)out.fields.size(),
                  out.node_scalar_name.empty() ? "无" : out.node_scalar_name.c_str());
     }
     return kOk;
@@ -1098,9 +1168,21 @@ Status pack_cgns_to_mvpack(const char* cgnsPath, const char* outPath,
     PackExtras ex;
     ex.cell_centers = &cm.cell_centers;
     if (!cm.node_scalar.empty()) ex.node_scalar = &cm.node_scalar;
-    if (!cm.scalar_raw.empty() && !cm.node_scalar_name.empty()) {
-        ex.node_fields.push_back(
-            std::make_pair(cm.node_scalar_name, cm.scalar_raw));
+    // v10：FlowSolution 里的全部标量都进包。cell 关联的解（真实 CFD 最常见）
+    // 以前被“只取节点场”丢掉了，云图只能拿底色糊过去。
+    for (size_t i = 0; i < cm.fields.size(); ++i) {
+        PackField pf;
+        pf.name = cm.fields[i].name;
+        pf.assoc = cm.fields[i].assoc;
+        pf.values = cm.fields[i].values;
+        ex.fields.push_back(pf);
+    }
+    // v10：块内单元拓扑。均匀轴对齐格靠 header 的 dim/grid_cell 隐式生成，
+    // 不必再存一份；弯曲/非结构网格必须有它才能切任意平面。
+    if (!cm.cell_offsets.empty() && !cm.cell_nodes.empty() &&
+        !(cm.uniform && cm.grid_cell > 0.0)) {
+        ex.cell_offsets = &cm.cell_offsets;
+        ex.cell_nodes = &cm.cell_nodes;
     }
     if (!cm.face_bc.empty()) {
         ex.face_bc = &cm.face_bc;

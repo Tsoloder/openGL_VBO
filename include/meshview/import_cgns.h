@@ -22,6 +22,14 @@
 
 namespace mvw {
 
+// 一条 FlowSolution 标量。assoc 用 kAssocCell / kAssocNode。
+struct CgnsField {
+    std::string name;
+    u32 assoc;
+    std::vector<f32> values;
+    CgnsField() : assoc(0) {}
+};
+
 // CGNS 的 ElementType（只列用得到的）
 enum CgnsElementType {
     kCgTri3   = 5,
@@ -58,6 +66,10 @@ struct CgnsMesh {
     std::vector<f32> node_scalar;   // 归一化，写进顶点
     std::vector<f32> scalar_raw;    // 原值，写入 FieldRecord（色标用）
     f64 scalar_min, scalar_max;
+
+    // v10：FlowSolution 里的全部标量。assoc 由数组长度决定：
+    // 长度等于节点数是节点场，等于单元数是单元场。真实 CFD 解多数是后者。
+    std::vector<CgnsField> fields;
 
     // 结构化 Zone 的单元排布（= VertexSize - 1，i 最快）。dim 全 0 表示
     // 非结构，或已经和其它 Zone 合并（合并后这套参数就不再成立）。

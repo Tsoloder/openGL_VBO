@@ -53,6 +53,7 @@ struct DisplayOptions {
     bool  show_axes;        // 屏幕坐标系（需求 §一 12）
     bool  color_by_entity;  // 按实体自动配色（需求 §一 20）
     bool  colormap;         // 云图：按顶点场值上色（需求 §一 17）
+    bool  slice_cell_edges; // 切片上画单元棱（看截面里的网格结构）
     bool  show_poles;       // 极性点：短边端点用小圆圈标出（需求 §一 13）
     bool  show_normals;     // 面法向量（需求 §一 19，缩放后长度不变）
     // 云图值域过滤（需求 §二 6）：只突出 [filter_lo, filter_hi] 区间
@@ -167,9 +168,21 @@ public:
     // 状态文本（供状态栏）
     QString hover_text() const { return hover_text_; }
     QString scene_text() const;
-    // 切片（只对结构化网格有效）
+    // ---- 切片 ----
+    // 轴对齐切片：均匀结构网格用 header 参数直接生成；其它网格靠块内单元拓扑。
     bool slice_available() const;
     void set_slice(int axis, float pos01, bool on);
+    // ---- 场数据（需求 §一 16/17、§二 6）----
+    // 包里每个标量一条，cell / node 关联都认。切换变量不重打包，
+    // 只把顶点标量重烘一遍（单元场靠 quad->cell 映射）。
+    int     field_count() const { return (int)fields_.size(); }
+    QString field_name(int i) const;
+    int     active_field() const { return active_field_; }
+    bool    set_active_field(int i);
+    // 关掉 TBO 采样，强制退回“重烘顶点标量”，用来做 A/B 对照
+    void    set_tbo_enabled(bool on) { tbo_enabled_ = on; }
+    bool    tbo_enabled() const { return tbo_enabled_; }
+    bool    has_cell_topology() const;
     void set_show_poles(bool on);
     void set_show_normals(bool on);
     // 需求 §二 6：把云图值域范围内的单元选成集合，返回个数
@@ -220,7 +233,25 @@ private:
     void camera_ray(int px, int py, double eye[3], double dir[3]) const;
     void update_hover(int px, int py);
     mvw::Mat4 current_vp();        // 同时记下 near/far，拾取要用它把深度换成长度
-    void scan_field_range();       // 扫一遍场数据取 min/max，色标刻度要用
+    void scan_field_range();       // 兼容入口：建立变量列表并选默认变量
+    void build_field_list();       // 扫包内场记录，建变量列表
+    void ensure_field_range(size_t i);   // 按需算某变量的 min/max（一次）
+    void apply_field_to_vertices();      // 把当前变量重烘到顶点第 4 个 u16
+    // TBO 场采样：单元场走三角形→单元表，节点场走顶点→节点表。
+    // 建表失败或表不完整时自动退回顶点标量（field_source_ = 0）。
+    void build_field_tbos();
+    void release_field_tbos();
+    bool ensure_field_tbo(size_t i);
+    void choose_field_source();
+    // 活跃变量在某单元上的归一化值（0..1），没有就返回 -1
+    float field_t_for_cell(mvw::u64 cell) const;
+    float field_t_for_node(mvw::u64 node) const;
+    // 块内单元拓扑：找到记录并按需取出各表（指向 mmap，不拷贝）
+    bool cell_topology(mvw::u32 block, const mvw::CellTopoAux** th,
+                       const mvw::BlockRecord** rec,
+                       const mvw::u16** pos, const mvw::u32** cell_off,
+                       const mvw::u32** cell_node, const mvw::u32** cell_global,
+                       const mvw::u32** node_global) const;
 
     // GPU 拾取：把当前可见几何渲染成 ID 缓冲，读回鼠标处那个像素。
     // 只渲染「拾取类别里勾选且当前可见」的对象，所以只勾线时拾取自然穿透到线。
@@ -236,6 +267,12 @@ private:
     void submit_for_pick(mvw::u32 b, const GeomSet& g, int face_lod, int edge_lod, int pass);
     void rebuild_slice();          // 按当前轴向与位置重建切片几何（需 GL 上下文当前）
     void rebuild_slice_any();      // 任意方向：平面与每个六面体单元求交
+    // 靠块内单元拓扑切（弯曲结构 / 非结构网格的唯一通路）：逐单元求截面多边形
+    void rebuild_slice_topo(bool any_plane);
+    // 切片辅助几何：单元棱 + 选中单元高亮。三条切片路径共用同一套截面表。
+    void rebuild_slice_aux_geometry();
+    // 把切片的某个三角形反查成全局单元号，查不到返回 0xFFFFFFFF
+    mvw::u32 slice_cell_of_tri(mvw::u32 prim) const;
     void build_poles();            // 扫一遍边索引，找出短边端点，做成极性点几何
     void print_memory_report() const;   // 按项拆开统计包内内存（需求 §四）
     // 面拓扑：给定记录下标，取出头与三张表（指向映射区，不拷贝）
@@ -264,7 +301,10 @@ private:
     struct FaceGroup {
         mvw::u32 ent;                 // 这组面挂的实体（BC）
         mvw::GeometryHandle h[3];     // lod 0/1/2
-        FaceGroup() : ent(0xFFFFFFFFu) {}
+        mvw::u32 rec[3];              // 对应的包内记录下标（变量重烘要用）
+        FaceGroup() : ent(0xFFFFFFFFu) {
+            rec[0] = rec[1] = rec[2] = 0xFFFFFFFFu;
+        }
     };
     struct GeomSet {
         std::vector<FaceGroup> faces;
@@ -309,6 +349,8 @@ private:
     // v5：每块的 quad->cell 表（直接指向 mmap，不拷贝）
     std::vector<const mvw::u32*> block_quad_cell_;
     std::vector<mvw::u32>        block_quad_cell_count_;
+    // v10：每块的单元拓扑记录下标（kGeomCellTopo），0xFFFFFFFF 表示没有
+    std::vector<mvw::u32>        block_topo_rec_;
     bool edge_geom_missing_;              // 包里没有边记录时退化
     // 面是否做背面剔除。默认关：CFD 边界面的绕序来自求解器与 CGNS 文件，
     // 不保证统一朝外（实测 OpenFOAM 导出的整块外壳朝内，CGNS 混合块有 4% 反绕）。
@@ -358,13 +400,51 @@ private:
     float  field_min_, field_max_;
     bool   field_valid_;
     QString field_name_;
+    // 变量列表：包里每个标量一条，可按 cell/node 关联
+    struct FieldInfo {
+        QString name;
+        mvw::u32 rec;
+        mvw::u32 assoc;
+        float lo, hi;
+        bool  range_ok;
+        FieldInfo() : rec(0xFFFFFFFFu), assoc(0), lo(0.0f), hi(1.0f), range_ok(false) {}
+    };
+    std::vector<FieldInfo> fields_;
+    int    active_field_;
+    // ---- 场数据 TBO ----
+    struct FieldTboSlot {
+        mvw::Tbo tbo;
+        bool ready;
+        FieldTboSlot() : ready(false) {}
+    };
+    std::vector<FieldTboSlot> field_tbo_;   // 与 fields_ 对齐，按需创建
+    mvw::Tbo cell_tri_tbo_;                 // 全表：三角形 → 单元
+    mvw::Tbo node_map_tbo_;                 // 全表：顶点 → 节点
+    mvw::Tbo dummy_tbo_;                    // 采样器占位，避免未绑定
+    std::vector<mvw::u32> cell_tri_base_;   // 包内记录下标 → 三角形表起点
+    std::vector<mvw::u32> cell_tri_count_;
+    std::vector<mvw::u32> node_map_base_;   // 块号 → 顶点表起点
+    std::vector<mvw::u32> node_map_count_;
+    bool   cell_tbo_ok_;
+    bool   node_tbo_ok_;
+    bool   tbo_enabled_;                    // MVW_NO_TBO=1 时强制走顶点标量
+    int    field_source_;                   // 0 顶点属性 / 1 单元场 / 2 节点场
+    mvw::u64 field_tbo_bytes_;
     // 切片
     bool   slice_on_;
     int    slice_axis_;      // 0=x 1=y 2=z
     float  slice_pos_;       // 0..1
     mvw::GeometryHandle slice_geom_;
+    // 切片上的单元棱（与切片共用顶点缓冲）
+    mvw::GeometryHandle slice_edge_geom_;
     // 切片上“被选中的单元”单独一份几何，用高亮色盖在上面
     mvw::GeometryHandle slice_sel_geom_;
+    // 切片截面表：每个三角形属于哪个单元、每个多边形的顶点范围与单元号
+    std::vector<mvw::u32> slice_tri_cell_;
+    std::vector<mvw::u32> slice_poly_begin_;
+    std::vector<mvw::u32> slice_poly_count_;
+    std::vector<mvw::u32> slice_poly_cell_;
+    bool   slice_cell_edges_prev_;   // 上一次的单元棱开关，用来判断要不要重建
     mvw::BitSet        cell_sel_;      // 单元选择集（1 亿单元 = 12.5 MB）
     // 任意方向切片
     bool   slice_any_;

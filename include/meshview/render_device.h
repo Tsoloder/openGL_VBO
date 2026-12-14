@@ -69,15 +69,34 @@ struct DrawStyle {
     f32    alpha;         // 0..1，独立于 color[3]
     bool   depth_write;   // 透明物体应关掉，避免遮挡自身体积
     bool   depth_test;
-    int    scalar_mode;   // 0=不用顶点标量，1=彩虹云图（场值随顶点存）
+    int    scalar_mode;   // 0=不用顶点标量，1=彩虹云图
     bool   wire_tri;      // 三角形以线框绘制（非结构网格没有边几何时用）
     bool   no_cull;       // 关背面剔除（非结构网格的面绕序不一定统一）
     // 云图值域过滤（需求 §二 6）：范围外的颜色压淡，用来突出“检查指标”区间
     int    filter_on;
     f32    filter_lo;
     f32    filter_hi;
+    // TBO 采样源：单元场走 gl_PrimitiveID 查三角形→单元，节点场走 gl_VertexID
+    // 查顶点→节点。source=0 时回到顶点属性里烘好的标量。
+    int         field_source;
+    gl::GLuint  field_tex;    // R32F，场值
+    gl::GLuint  cell_tex;     // R32UI，三角形→单元
+    gl::GLuint  node_tex;     // R32UI，顶点→节点
+    mvw::u32    cell_base;    // 本记录在三角形表里的起点
+    mvw::u32    node_base;    // 本块在顶点→节点表里的起点
+    f32         field_lo;
+    f32         field_span;
 
     DrawStyle();
+};
+
+// 纹理缓冲对象。场数据与索引表都放这里，切换变量只换纹理，不动几何。
+struct Tbo {
+    gl::GLuint tex;
+    gl::GLuint buf;
+    u64        bytes;
+    Tbo() : tex(0), buf(0), bytes(0) {}
+    bool valid() const { return tex != 0; }
 };
 
 // 一个可绘制项。几何字节归池所有，变换（origin/extent）与索引范围属于这一项本身。
@@ -150,6 +169,12 @@ public:
 
     void end_frame();
 
+    // ---- 纹理缓冲（TBO）----
+    // fmt 用 GL_R32F（场值）或 GL_R32UI（索引表）。上传后不可变，
+    // 换内容就重建一个。调用时必须已有当前上下文。
+    bool create_tbo(const void* data, u64 bytes, gl::GLenum fmt, Tbo& out);
+    void destroy_tbo(Tbo& t);
+
     // 耗时统计（毫秒），由宿主每帧读取
     f64 last_frame_ms() const { return last_frame_ms_; }
 
@@ -188,6 +213,11 @@ private:
     gl::GLint  u_filter_on_;
     gl::GLint  u_filter_lo_;
     gl::GLint  u_filter_hi_;
+    gl::GLint  u_field_src_;
+    gl::GLint  u_field_lo_;
+    gl::GLint  u_field_span_;
+    gl::GLint  u_cell_base_;
+    gl::GLint  u_node_base_;
     f64      last_frame_ms_;
     f64      frame_start_;
     char     version_[256];

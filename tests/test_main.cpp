@@ -628,6 +628,14 @@ static void test_cgns_structured() {
     CHECK(std::fabs(m.scalar_min) < 1e-6);
     CHECK(std::fabs(m.scalar_max - 2.3) < 1e-6);   // 原值存的是 f32
 
+    // v10：FlowSolution 的全部标量都要进 fields（这里只有节点场 Pressure）
+    CHECK_EQ(m.fields.size(), 1u);
+    if (!m.fields.empty()) {
+        CHECK(m.fields[0].name == "Pressure");
+        CHECK_EQ(m.fields[0].assoc, kAssocNode);
+        CHECK_EQ(m.fields[0].values.size(), 819u);
+    }
+
     // 打包：结构化参数（dim/origin/grid_cell）要跟着进 header，否则切片用不了
     {
         OpenFoamPackOptions po;
@@ -733,9 +741,178 @@ static void test_cgns_poly() {
             }
         }
         CHECK_EQ(tri_bytes, (u64)24 * 3 * 4);
-        CHECK_EQ(aux_bytes, (u64)11 * 4);      // 每张面一个 u32：所属单元 + 顶点数
+        // v10：附加区已经是 TopoAux + quad->cell + 拓扑表 + 顶点→节点表，
+        // 不再只是“每张面一个 u32”。这里校验结构与内容，而不是死记字节数。
+        CHECK(aux_bytes >= sizeof(TopoAux));
+        for (u32 i = 0; i < rd.block_count(); ++i) {
+            const BlockRecord* br = rd.block(i);
+            if (!br || br->kind != kGeomFace || br->lod != 0) continue;
+            u64 ab = 0;
+            const void* aux = rd.block_aux(i, &ab);
+            if (!aux || ab < sizeof(TopoAux)) break;
+            const TopoAux* th = (const TopoAux*)aux;
+            CHECK_EQ(th->nquad, 24u);
+            CHECK(th->off_vertex_node != 0);
+            const u64 end = (u64)th->off_quad_cell + (u64)th->nquad * 4;
+            CHECK(end <= ab);
+            if (end <= ab) {
+                const u32* qc = (const u32*)((const u8*)aux + th->off_quad_cell);
+                bool qok = true;
+                for (u32 q = 0; q < th->nquad; ++q)
+                    if ((qc[q] & 0x0FFFFFFFu) > 1u) qok = false;
+                CHECK(qok);
+            }
+            break;
+        }
         rd.close();
     }
+}
+
+// ---------------------------------------------------------------------------
+// v10：多变量场 + 块内单元拓扑。
+// 造一个单六面体，给一条单元场与完整单元连通性，验证打包后：
+//   - 存在 kGeomCellTopo 记录，offsets/连接/全局号都对；
+//   - 第一张面记录挂了「局部顶点 → 全局节点号」表；
+//   - 单元场按 kAssocCell 落盘。
+// ---------------------------------------------------------------------------
+static void test_field_and_cell_topo() {
+    std::printf("[field_topo]\n");
+
+    OpenFoamMesh m;
+    const f64 P[8][3] = {
+        { 0,0,0 }, { 1,0,0 }, { 1,1,0 }, { 0,1,0 },
+        { 0,0,1 }, { 1,0,1 }, { 1,1,1 }, { 0,1,1 }
+    };
+    for (int i = 0; i < 8; ++i) {
+        m.points.push_back(P[i][0]);
+        m.points.push_back(P[i][1]);
+        m.points.push_back(P[i][2]);
+    }
+    const u32 quads[6][4] = {
+        { 0,3,2,1 }, { 4,5,6,7 }, { 0,1,5,4 },
+        { 1,2,6,5 }, { 2,3,7,6 }, { 3,0,4,7 }
+    };
+    m.face_offsets.push_back(0);
+    for (int f = 0; f < 6; ++f) {
+        for (int k = 0; k < 4; ++k) m.face_verts.push_back(quads[f][k]);
+        m.face_offsets.push_back((u32)m.face_verts.size());
+    }
+    m.face_owner.assign(6, 0);
+    // face_neighbour 留空：所有面都是边界
+
+    std::vector<f64> centers;
+    centers.push_back(0.5); centers.push_back(0.5); centers.push_back(0.5);
+    std::vector<u32> coff;
+    coff.push_back(0);
+    coff.push_back(8);
+    std::vector<u32> cnodes;
+    for (u32 i = 0; i < 8; ++i) cnodes.push_back(i);
+
+    PackExtras ex;
+    ex.cell_centers = &centers;
+    ex.cell_offsets = &coff;
+    ex.cell_nodes = &cnodes;
+    ex.grid_type = kGridUnstructured;
+    PackField pf;
+    pf.name = "T";
+    pf.assoc = kAssocCell;
+    pf.values.push_back(42.0f);
+    ex.fields.push_back(pf);
+
+    OpenFoamPackOptions po;
+    po.verbose = false;
+    const char* out = "test_v10.mvpack";
+    CHECK_EQ(pack_faces_to_mvpack(m, out, po, &ex), (int)kOk);
+
+    PackReader rd;
+    CHECK_EQ(rd.open(out), (int)kOk);
+    CHECK_EQ(rd.header().version, (long long)kPackVersion);
+    CHECK_EQ(rd.header().cell_count, 1);
+
+    // 单元场
+    const FieldRecord* fr = rd.find_field("T");
+    CHECK(fr != 0);
+    if (fr) {
+        CHECK_EQ(fr->assoc, kAssocCell);
+        CHECK_EQ(fr->count, 1);
+        const float* v = (const float*)rd.field_data(0);
+        CHECK(v != 0);
+        if (v) CHECK(std::fabs((double)v[0] - 42.0) < 1e-6);
+    }
+
+    // 单元拓扑记录
+    u32 topo_rec = 0xFFFFFFFFu;
+    u32 face0 = 0xFFFFFFFFu;
+    for (u32 i = 0; i < rd.block_count(); ++i) {
+        const BlockRecord* r = rd.block(i);
+        if (!r) continue;
+        if (r->kind == kGeomCellTopo) topo_rec = i;
+        if (r->kind == kGeomFace && r->lod == 0 && r->ref_record == 0 && face0 == 0xFFFFFFFFu)
+            face0 = i;
+    }
+    CHECK(topo_rec != 0xFFFFFFFFu);
+    if (topo_rec != 0xFFFFFFFFu) {
+        const BlockRecord* tr = rd.block(topo_rec);
+        u64 ab = 0;
+        const void* aux = rd.block_aux(topo_rec, &ab);
+        CHECK(tr != 0 && aux != 0 && ab >= sizeof(CellTopoAux));
+        if (tr && aux && ab >= sizeof(CellTopoAux)) {
+            const CellTopoAux* th = (const CellTopoAux*)aux;
+            CHECK_EQ(th->ncell, 1);
+            CHECK_EQ(th->nnode, 8);
+            CHECK_EQ(tr->vertex_stride, 6);
+            CHECK_EQ(tr->vertex_bytes, 8u * 6u);
+            CHECK(rd.block_vertex(topo_rec) != 0);
+
+            const u64 end_off = (u64)th->off_cell_off + (u64)(th->ncell + 1) * 4;
+            const u64 end_glob = (u64)th->off_cell_global + (u64)th->ncell * 4;
+            const u64 end_ng = (u64)th->off_node_global + (u64)th->nnode * 4;
+            CHECK(end_off <= ab);
+            CHECK(end_glob <= ab);
+            CHECK(end_ng <= ab);
+
+            const u32* co = (const u32*)((const u8*)aux + th->off_cell_off);
+            const u32* cn = (const u32*)((const u8*)aux + th->off_cell_node);
+            const u32* cg = (const u32*)((const u8*)aux + th->off_cell_global);
+            const u32* ng = (const u32*)((const u8*)aux + th->off_node_global);
+            CHECK_EQ(co[0], 0);
+            CHECK_EQ(co[1], 8);
+            bool nodes_ok = true;
+            for (u32 k = 0; k < 8; ++k)
+                if (cn[k] >= th->nnode) nodes_ok = false;
+            CHECK(nodes_ok);
+            CHECK_EQ(cg[0], 0);
+            bool ng_ok = true;
+            for (u32 k = 0; k < 8; ++k)
+                if (ng[k] > 7) ng_ok = false;
+            CHECK(ng_ok);
+        }
+    }
+
+    // 第一张面记录挂顶点→节点表
+    CHECK(face0 != 0xFFFFFFFFu);
+    if (face0 != 0xFFFFFFFFu) {
+        const BlockRecord* fr2 = rd.block(face0);
+        u64 ab = 0;
+        const void* aux = rd.block_aux(face0, &ab);
+        CHECK(fr2 != 0 && aux != 0 && ab >= sizeof(TopoAux));
+        if (fr2 && aux && ab >= sizeof(TopoAux)) {
+            const TopoAux* th = (const TopoAux*)aux;
+            CHECK(th->off_vertex_node != 0);
+            const u32 nvert = (u32)(fr2->vertex_bytes / 8);
+            const u64 end = (u64)th->off_vertex_node + (u64)nvert * 4;
+            CHECK(end <= ab);
+            if (end <= ab) {
+                const u32* vmap = (const u32*)((const u8*)aux + th->off_vertex_node);
+                bool ok = true;
+                for (u32 v = 0; v < nvert; ++v)
+                    if (vmap[v] > 7) ok = false;
+                CHECK(ok);
+            }
+        }
+    }
+
+    rd.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -755,6 +932,7 @@ int main() {
     test_openfoam();
     test_cgns_structured();
     test_cgns_poly();
+    test_field_and_cell_topo();
 
     std::printf("----------------------------\n");
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);

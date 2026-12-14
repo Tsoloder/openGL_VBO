@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <utility>
@@ -23,6 +24,156 @@ OpenFoamPackOptions::OpenFoamPackOptions()
 
 StructPackParams::StructPackParams() : cell(0.0) {
     for (int i = 0; i < 3; ++i) { dim[i] = 0; origin[i] = 0.0; }
+}
+
+// ---------------------------------------------------------------------------
+// v10：从面表反推「单元 → 节点」。OpenFOAM 只给面，没给单元连通性；
+// 每个单元的所有节点就是它所有面的节点并集。上限 500 万单元，再大直接放弃，
+// 不拿几百 MB 换一个可选的拓扑。
+// ---------------------------------------------------------------------------
+static Status derive_cell_topology_from_faces(const OpenFoamMesh& mesh, u64 ncell,
+                                              std::vector<u32>& out_off,
+                                              std::vector<u32>& out_nodes) {
+    const size_t n = (size_t)ncell;
+    if (n == 0) return kOk;
+    std::vector<std::vector<u32> > per(n);
+    const u64 nf = mesh.face_count();
+    for (u64 f = 0; f < nf; ++f) {
+        const u32 b = mesh.face_offsets[(size_t)f];
+        const u32 e = mesh.face_offsets[(size_t)f + 1];
+        const u32 owner = (f < mesh.face_owner.size())
+                          ? mesh.face_owner[(size_t)f] : 0xFFFFFFFFu;
+        const u32 nb = (f < mesh.face_neighbour.size())
+                       ? mesh.face_neighbour[(size_t)f] : 0xFFFFFFFFu;
+        if (owner < ncell) {
+            std::vector<u32>& v = per[(size_t)owner];
+            for (u32 k = b; k < e; ++k) v.push_back(mesh.face_verts[(size_t)k]);
+        }
+        if (nb != 0xFFFFFFFFu && nb < ncell) {
+            std::vector<u32>& v = per[(size_t)nb];
+            for (u32 k = b; k < e; ++k) v.push_back(mesh.face_verts[(size_t)k]);
+        }
+    }
+    out_off.clear();
+    out_nodes.clear();
+    out_off.push_back(0);
+    for (size_t c = 0; c < n; ++c) {
+        std::vector<u32>& v = per[c];
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        out_nodes.insert(out_nodes.end(), v.begin(), v.end());
+        out_off.push_back((u32)out_nodes.size());
+    }
+    return kOk;
+}
+
+// ---------------------------------------------------------------------------
+// v10：一个块的单元拓扑。
+// 顶点区写块内全部节点的量化坐标（u16 x3，stride 6），附加区写
+// CellTopoAux + 单元节点偏移 + 局部节点号 + 全局单元号。
+// ---------------------------------------------------------------------------
+static Status build_cell_topo_block(const OpenFoamMesh& mesh,
+                                    const std::vector<u32>& cell_off,
+                                    const std::vector<u32>& cell_nodes,
+                                    const std::vector<u64>& cell_order,
+                                    const BlockSplit& blk,
+                                    std::vector<u32>& stamp,
+                                    std::vector<u32>& local,
+                                    u32 stamp_id,
+                                    std::vector<u16>& verts,
+                                    std::vector<u8>& aux,
+                                    BlockRecord& rec) {
+    const u64 npt = mesh.point_count();
+    const u32 ncell = (u32)blk.cell_count;
+    verts.clear();
+    aux.clear();
+    if (ncell == 0) return kOk;
+    if (cell_off.size() < 2) return kOk;
+
+    std::vector<u32> nodes;            // 局部号 -> 全局节点号
+    std::vector<u32> cell_off_local;
+    std::vector<u32> cell_node_local;
+    std::vector<u32> cell_global;
+    nodes.reserve((size_t)ncell);
+    cell_off_local.reserve((size_t)ncell + 1);
+    cell_node_local.reserve((size_t)ncell * 8);
+    cell_global.reserve(ncell);
+    cell_off_local.push_back(0);
+
+    BBox3d bb;
+    u32 max_npe = 0;
+
+    for (u32 k = 0; k < ncell; ++k) {
+        const u64 ci = cell_order[(size_t)(blk.cell_begin + k)];
+        cell_global.push_back((u32)ci);
+        if (ci + 1 >= (u64)cell_off.size()) return kCorrupt;
+        const u32 b = cell_off[(size_t)ci];
+        const u32 e = cell_off[(size_t)ci + 1];
+        u32 npe = 0;
+        for (u32 j = b; j < e; ++j) {
+            if ((size_t)j >= cell_nodes.size()) break;
+            const u32 g = cell_nodes[(size_t)j];
+            if (g >= npt) continue;
+            if (stamp[(size_t)g] != stamp_id) {
+                stamp[(size_t)g] = stamp_id;
+                local[(size_t)g] = (u32)nodes.size();
+                nodes.push_back(g);
+                bb.expand(Vec3d(mesh.points[(size_t)g * 3 + 0],
+                                mesh.points[(size_t)g * 3 + 1],
+                                mesh.points[(size_t)g * 3 + 2]));
+            }
+            cell_node_local.push_back(local[(size_t)g]);
+            ++npe;
+        }
+        if (npe > max_npe) max_npe = npe;
+        cell_off_local.push_back((u32)cell_node_local.size());
+    }
+    if (nodes.empty()) { verts.clear(); return kOk; }
+
+    const Vec3d ex = bb.extent();
+    const f64 sx = ex.x > 0 ? ex.x / 65535.0 : 1.0;
+    const f64 sy = ex.y > 0 ? ex.y / 65535.0 : 1.0;
+    const f64 sz = ex.z > 0 ? ex.z / 65535.0 : 1.0;
+
+    verts.assign((size_t)nodes.size() * 3, 0);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const u32 g = nodes[i];
+        verts[i * 3 + 0] = (u16)((mesh.points[(size_t)g * 3 + 0] - bb.mn.x) / sx + 0.5);
+        verts[i * 3 + 1] = (u16)((mesh.points[(size_t)g * 3 + 1] - bb.mn.y) / sy + 0.5);
+        verts[i * 3 + 2] = (u16)((mesh.points[(size_t)g * 3 + 2] - bb.mn.z) / sz + 0.5);
+    }
+
+    const u32 hdr = (u32)sizeof(CellTopoAux);
+    const u32 off_coff = hdr;
+    const u32 off_cnode = off_coff + (u32)(cell_off_local.size() * 4);
+    const u32 off_cglob = off_cnode + (u32)(cell_node_local.size() * 4);
+    const u32 off_nglob = off_cglob + (u32)(cell_global.size() * 4);
+    aux.assign((size_t)off_nglob + (size_t)nodes.size() * 4, 0);
+
+    CellTopoAux* th = (CellTopoAux*)aux.data();
+    th->ncell = ncell;
+    th->nnode = (u32)nodes.size();
+    th->off_cell_off = off_coff;
+    th->off_cell_node = off_cnode;
+    th->off_cell_global = off_cglob;
+    th->off_node_global = off_nglob;
+    th->max_npe = max_npe;
+    u32* coff = (u32*)(aux.data() + off_coff);
+    for (size_t i = 0; i < cell_off_local.size(); ++i) coff[i] = cell_off_local[i];
+    u32* cnode = (u32*)(aux.data() + off_cnode);
+    for (size_t i = 0; i < cell_node_local.size(); ++i) cnode[i] = cell_node_local[i];
+    u32* cglob = (u32*)(aux.data() + off_cglob);
+    for (size_t i = 0; i < cell_global.size(); ++i) cglob[i] = cell_global[i];
+    u32* nglob = (u32*)(aux.data() + off_nglob);
+    for (size_t i = 0; i < nodes.size(); ++i) nglob[i] = nodes[i];
+
+    rec.cell_begin = blk.cell_begin;
+    rec.cell_count = blk.cell_count;
+    rec.origin[0] = bb.mn.x; rec.origin[1] = bb.mn.y; rec.origin[2] = bb.mn.z;
+    rec.scale[0] = (f32)sx; rec.scale[1] = (f32)sy; rec.scale[2] = (f32)sz;
+    rec.bbox[0] = bb.mn.x; rec.bbox[1] = bb.mn.y; rec.bbox[2] = bb.mn.z;
+    rec.bbox[3] = bb.mx.x; rec.bbox[4] = bb.mx.y; rec.bbox[5] = bb.mx.z;
+    return kOk;
 }
 
 Status pack_openfoam_to_mvpack(const char* polyMeshDir, const char* outPath,
@@ -289,11 +440,61 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
     std::vector<u32> idx;
     std::vector<u32> nodes;
 
+    // ---- v10：块内单元拓扑（可选）。调用方给了就用；没给就从面表反推。----
+    // 代价约 46 字节/单元，亿级真实非结构算例会明显吃亏，留 MVW_NO_CELL_TOPO=1 关掉。
+    const bool want_topo = (std::getenv("MVW_NO_CELL_TOPO") == 0);
+    const std::vector<u32>* topo_off = (extras && want_topo) ? extras->cell_offsets : 0;
+    const std::vector<u32>* topo_nodes = (extras && want_topo) ? extras->cell_nodes : 0;
+    std::vector<u32> derived_off;
+    std::vector<u32> derived_nodes;
+    if ((!topo_off || !topo_nodes || topo_off->empty()) && ncell > 0 && want_topo) {
+        if (ncell <= 5000000ull) {
+            if (derive_cell_topology_from_faces(mesh, ncell, derived_off, derived_nodes) == kOk &&
+                !derived_off.empty()) {
+                topo_off = &derived_off;
+                topo_nodes = &derived_nodes;
+            }
+        } else if (opt.verbose) {
+            log_warn("单元数 %llu 超过 500 万，跳过块内单元拓扑（任意方向切片不可用）",
+                     (unsigned long long)ncell);
+        }
+    }
+    const u32 topo_stamp_base = (u32)ot.blocks.size() + 1;
+    u64 topo_cells = 0;
+    u64 topo_bytes = 0;
+
     u64 total_vb = 0, total_ib = 0, built = 0;
+
+    // 每个块写一条 kGeomCellTopo 记录。没有边界面的内部块也要写，
+    // 否则它只能被拾取到却永远看不见，也切不出切片。
+    auto write_cell_topo = [&](size_t bi) -> Status {
+        if (!topo_off || !topo_nodes || topo_off->empty()) return kOk;
+        BlockRecord rec;
+        std::memset(&rec, 0, sizeof(rec));
+        std::vector<u16> tv;
+        std::vector<u8> ta;
+        Status ts = build_cell_topo_block(mesh, *topo_off, *topo_nodes, ot.cell_order,
+                                          ot.blocks[bi], stamp, local,
+                                          topo_stamp_base + (u32)bi, tv, ta, rec);
+        if (ts != kOk || tv.empty()) return ts;
+        rec.id = (u32)bi;
+        rec.kind = kGeomCellTopo;
+        rec.lod = 0;
+        rec.entity_id = block_ent[bi];
+        rec.vertex_stride = 6;
+        topo_cells += ot.blocks[bi].cell_count;
+        topo_bytes += (u64)tv.size() * 2 + (u64)ta.size();
+        return w.add_block(rec, tv.data(), (u64)tv.size() * 2, 0, 0,
+                           ta.data(), (u64)ta.size());
+    };
 
     for (size_t bi = 0; bi < ot.blocks.size(); ++bi) {
         const std::vector<u32>& tris = block_tris[bi];
-        if (tris.empty()) continue;
+        if (tris.empty()) {
+            st = write_cell_topo(bi);
+            if (st != kOk) return st;
+            continue;
+        }
         const u32 stamp_id = (u32)(bi + 1);
 
         // 收集节点
@@ -386,10 +587,12 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
             // v9：附加区带完整的 TopoAux 头与拓扑表。
             // 非结构网格的面是三角形，所以 face_edges_per = 3；
             // 单元 8 点表只对六面体有意义，这里不写（off_cell_nodes = 0）。
+            // v10：第一组面上再挂一份「局部顶点 → 全局节点号」，变量切换要用。
             std::vector<u8> auxbuf;
             std::vector<u32> fe, enodes, efaces;
             auto build_aux = [&](const std::vector<u32>& gidx,
-                                 const std::vector<u32>& cells) {
+                                 const std::vector<u32>& cells,
+                                 bool with_vmap) {
                 fe.clear(); enodes.clear(); efaces.clear();
                 const size_t ntri = gidx.size() / 3;
                 fe.resize(ntri * 3);
@@ -415,30 +618,46 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
                         fe[t * 3 + (size_t)k] = e;
                     }
                 }
-                const u32 nedge = (u32)(enodes.size() / 2);
+                u32 nedge = (u32)(enodes.size() / 2);
+                // 拓扑表的边号/面号是 u16。超过 65535 就不写表，只留 quad->cell
+                // 与顶点映射：宁可少一张表，也不让截断把拓扑悄悄写坏。
+                const bool topo_fits = (ntri <= 65535u) && (nedge <= 65535u);
+                if (!topo_fits) {
+                    nedge = 0;
+                    fe.clear(); enodes.clear(); efaces.clear();
+                }
+                const u32 vmap_bytes = with_vmap ? (u32)(nodes.size() * 4) : 0;
                 auxbuf.assign((size_t)sizeof(TopoAux)
                               + cells.size() * 4
-                              + ntri * 3 * 2
+                              + (topo_fits ? ntri * 3 * 2 : 0)
                               + (size_t)nedge * 2 * 2
-                              + (size_t)nedge * 2 * 2, 0);
+                              + (size_t)nedge * 2 * 2
+                              + vmap_bytes, 0);
                 TopoAux* th = (TopoAux*)auxbuf.data();
                 th->nquad = (u32)ntri;
                 th->nedge = nedge;
                 th->off_quad_cell = (u32)sizeof(TopoAux);
                 th->off_face_edge = th->off_quad_cell + (u32)cells.size() * 4;
-                th->off_edge_node = th->off_face_edge + (u32)ntri * 3 * 2;
+                th->off_edge_node = th->off_face_edge + (topo_fits ? (u32)ntri * 3 * 2 : 0u);
                 th->off_edge_face = th->off_edge_node + nedge * 2 * 2;
                 th->off_cell_nodes = 0;
                 th->face_edges_per = 3;
+                th->off_vertex_node = with_vmap ? (th->off_edge_face + nedge * 2 * 2) : 0u;
                 u32* qc = (u32*)(auxbuf.data() + th->off_quad_cell);
                 for (size_t i = 0; i < cells.size(); ++i) qc[i] = cells[i];
-                u16* pfe = (u16*)(auxbuf.data() + th->off_face_edge);
-                for (size_t i = 0; i < fe.size(); ++i) pfe[i] = (u16)fe[i];
-                u16* pen = (u16*)(auxbuf.data() + th->off_edge_node);
-                for (size_t i = 0; i < enodes.size(); ++i) pen[i] = (u16)enodes[i];
-                u16* pef = (u16*)(auxbuf.data() + th->off_edge_face);
-                for (size_t i = 0; i < efaces.size(); ++i)
-                    pef[i] = (efaces[i] == 0xFFFFFFFFu) ? kTopoNoFace : (u16)efaces[i];
+                if (topo_fits) {
+                    u16* pfe = (u16*)(auxbuf.data() + th->off_face_edge);
+                    for (size_t i = 0; i < fe.size(); ++i) pfe[i] = (u16)fe[i];
+                    u16* pen = (u16*)(auxbuf.data() + th->off_edge_node);
+                    for (size_t i = 0; i < enodes.size(); ++i) pen[i] = (u16)enodes[i];
+                    u16* pef = (u16*)(auxbuf.data() + th->off_edge_face);
+                    for (size_t i = 0; i < efaces.size(); ++i)
+                        pef[i] = (efaces[i] == 0xFFFFFFFFu) ? kTopoNoFace : (u16)efaces[i];
+                }
+                if (with_vmap && vmap_bytes) {
+                    u32* vn = (u32*)(auxbuf.data() + th->off_vertex_node);
+                    for (size_t i = 0; i < nodes.size(); ++i) vn[i] = nodes[i];
+                }
                 return std::make_pair((const void*)auxbuf.data(), (u64)auxbuf.size());
             };
 
@@ -466,7 +685,7 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
                 if (!bcl.empty() && gi < bc_ent[bi].size())
                     r.entity_id = bc_ent[bi][gi];
 
-                std::pair<const void*, u64> ax = build_aux(gidx, gcell);
+                std::pair<const void*, u64> ax = build_aux(gidx, gcell, !wrote_first);
                 if (!wrote_first) {
                     st = w.add_block(r, verts.data(), (u64)verts.size() * 2,
                                      gidx.data(), (u64)gidx.size() * 4,
@@ -533,28 +752,59 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
         if (st != kOk) return st;
         total_vb += (u64)verts.size() * 2;
 
+        st = write_cell_topo(bi);
+        if (st != kOk) return st;
+
         ++built;
     }
 
-    // ---- 额外场（可选）：先单元场，再节点场 ----
+    // ---- 场数据（可选）----
+    // 先写旧的 cell_fields / node_fields（合成网格与老调用方在用），
+    // 再写 v10 的统一字段表。同名同关联只保留一份，避免打包后出现两条 Pressure。
     if (extras) {
+        std::vector<std::string> added_name;
+        std::vector<u32> added_assoc;
+
+        auto add_one = [&](const std::string& name, u32 assoc,
+                           const std::vector<f32>& vals) -> Status {
+            if (vals.empty()) return kOk;
+            const u64 want = (assoc == kAssocCell) ? ncell : npt;
+            if ((u64)vals.size() != want) {
+                log_warn("场 %s 长度 %llu 与%s数 %llu 不符，跳过",
+                         name.c_str(), (unsigned long long)vals.size(),
+                         assoc == kAssocCell ? "单元" : "节点", (unsigned long long)want);
+                return kOk;
+            }
+            for (size_t i = 0; i < added_name.size(); ++i)
+                if (added_assoc[i] == assoc && added_name[i] == name) return kOk;
+            FieldRecord fr;
+            std::memset(&fr, 0, sizeof(fr));
+            std::strncpy(fr.name, name.c_str(), sizeof(fr.name) - 1);
+            fr.assoc = assoc;
+            fr.type  = kFieldScalar;
+            fr.comps = 1;
+            fr.count = (u64)vals.size();
+            const Status s2 = w.add_field(fr, vals.data(), (u64)vals.size() * sizeof(f32));
+            if (s2 == kOk) {
+                added_name.push_back(name);
+                added_assoc.push_back(assoc);
+            }
+            return s2;
+        };
+
         for (int pass = 0; pass < 2; ++pass) {
             const std::vector<std::pair<std::string, std::vector<f32> > >& src =
                 (pass == 0) ? extras->cell_fields : extras->node_fields;
             const u32 assoc = (pass == 0) ? kAssocCell : kAssocNode;
             for (size_t fi = 0; fi < src.size(); ++fi) {
-                const std::vector<f32>& vals = src[fi].second;
-                if (vals.empty()) continue;
-                FieldRecord fr;
-                std::memset(&fr, 0, sizeof(fr));
-                std::strncpy(fr.name, src[fi].first.c_str(), sizeof(fr.name) - 1);
-                fr.assoc = assoc;
-                fr.type  = kFieldScalar;
-                fr.comps = 1;
-                fr.count = (u64)vals.size();
-                st = w.add_field(fr, vals.data(), (u64)vals.size() * sizeof(f32));
+                st = add_one(src[fi].first, assoc, src[fi].second);
                 if (st != kOk) return st;
             }
+        }
+        for (size_t fi = 0; fi < extras->fields.size(); ++fi) {
+            const PackField& pf = extras->fields[fi];
+            st = add_one(pf.name, pf.assoc, pf.values);
+            if (st != kOk) return st;
         }
     }
 
@@ -565,9 +815,10 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
     }
 
     if (opt.verbose) {
-        log_info("写出 %s：块 %llu / 记录 %u，顶点 %.1f MB 索引 %.1f MB",
+        log_info("写出 %s：块 %llu / 记录 %u，顶点 %.1f MB 索引 %.1f MB，单元拓扑 %llu 单元 %.1f MB",
                  outPath, (unsigned long long)built, w.block_count(),
-                 (double)total_vb / 1048576.0, (double)total_ib / 1048576.0);
+                 (double)total_vb / 1048576.0, (double)total_ib / 1048576.0,
+                 (unsigned long long)topo_cells, (double)topo_bytes / 1048576.0);
     }
     return kOk;
 }

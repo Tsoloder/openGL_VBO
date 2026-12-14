@@ -70,6 +70,14 @@ struct StructPackParams {
     StructPackParams();
 };
 
+// 打包时的额外场。assoc 决定按单元还是按节点排。
+struct PackField {
+    std::string name;
+    u32 assoc;                      // kAssocCell / kAssocNode
+    std::vector<f32> values;
+    PackField() : assoc(0) {}
+};
+
 struct PackExtras {
     // 单元中心（3*cell_count）。给了就不再用边界面反推。
     const std::vector<f64>* cell_centers;
@@ -79,15 +87,23 @@ struct PackExtras {
     const std::vector<u32>* face_bc;
     std::vector<std::string> bc_names;
     // 额外场：名字 + 数据（f32）。cell_fields 按单元关联，node_fields 按节点关联。
+    // v10 起用 fields 统一表达，旧的这两个仍保留（合成网格路径在用）。
     std::vector<std::pair<std::string, std::vector<f32> > > cell_fields;
     std::vector<std::pair<std::string, std::vector<f32> > > node_fields;
+    std::vector<PackField> fields;
+    // v10：块内单元拓扑（cell_offsets[cell_count+1] + cell_nodes）。
+    // 给了就随包写一份 kGeomCellTopo 记录，切片与体内查询靠它。
+    // 均匀结构网格不用给（dim/grid_cell 已经能隐式生成），省体积。
+    const std::vector<u32>* cell_offsets;
+    const std::vector<u32>* cell_nodes;
     // 结构化网格参数（可选）
     const StructPackParams* struct_params;
     // 网格类型（可选）：kGridStructured/kGridUnstructured/kGridHybrid，-1 = 看面表自动判
     int grid_type;
 
     PackExtras()
-        : cell_centers(0), node_scalar(0), face_bc(0), struct_params(0), grid_type(-1) {}
+        : cell_centers(0), node_scalar(0), face_bc(0),
+          cell_offsets(0), cell_nodes(0), struct_params(0), grid_type(-1) {}
 };
 
 Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,

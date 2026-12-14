@@ -77,7 +77,9 @@ DrawStyle::DrawStyle()
     : shade(kShadeLit), gradient(kGradientOff), point_shape(kPointDot),
       point_size(4.0f), line_width(1.0f), alpha(1.0f),
       depth_write(true), depth_test(true), scalar_mode(0), wire_tri(false), no_cull(false),
-      filter_on(0), filter_lo(0.0f), filter_hi(1.0f) {
+      filter_on(0), filter_lo(0.0f), filter_hi(1.0f),
+      field_source(0), field_tex(0), cell_tex(0), node_tex(0),
+      cell_base(0), node_base(0), field_lo(0.0f), field_span(1.0f) {
     color[0] = color[1] = color[2] = 0.75f; color[3] = 1.0f;
     color2[0] = color2[1] = color2[2] = 0.25f; color2[3] = 1.0f;
     grad_min[0] = grad_min[1] = grad_min[2] = 0.0f;
@@ -99,12 +101,25 @@ static const char* kVS =
     "uniform vec3  uOrigin;\n"
     "uniform vec3  uExtent;\n"
     "uniform float uPointSize;\n"
+    // TBO 采样：节点场按 gl_VertexID（索引绘制时等于局部顶点号）查顶点→节点表
+    "uniform int   uFieldSrc;\n"
+    "uniform samplerBuffer  uFieldTex;\n"
+    "uniform usamplerBuffer uVNodeTex;\n"
+    "uniform int   uNodeBase;\n"
+    "uniform float uFieldLo;\n"
+    "uniform float uFieldSpan;\n"
     "out vec3 vWorld;\n"
     "out float vScalar;\n"
     "void main() {\n"
     "    vec3 p = uOrigin + aQ * uExtent;\n"
     "    vWorld = p;\n"
-    "    vScalar = aScalar;\n"
+    "    float s = aScalar;\n"
+    "    if (uFieldSrc == 2) {\n"
+    "        uint gn = texelFetch(uVNodeTex, gl_VertexID + uNodeBase).r;\n"
+    "        s = clamp((texelFetch(uFieldTex, int(gn)).r - uFieldLo)\n"
+    "                  / max(uFieldSpan, 1e-20), 0.0, 1.0);\n"
+    "    }\n"
+    "    vScalar = s;\n"
     "    gl_Position = uMVP * vec4(p, 1.0);\n"
     "    gl_PointSize = uPointSize;\n"
     "}\n";
@@ -128,6 +143,13 @@ static const char* kFS =
     "uniform int   uFilterOn;\n"
     "uniform float uFilterLo;\n"
     "uniform float uFilterHi;\n"
+    // 单元场：gl_PrimitiveID 查三角形→单元，再查场值
+    "uniform int   uFieldSrc;\n"
+    "uniform samplerBuffer  uFieldTex;\n"
+    "uniform usamplerBuffer uCellTex;\n"
+    "uniform int   uCellBase;\n"
+    "uniform float uFieldLo;\n"
+    "uniform float uFieldSpan;\n"
     "out vec4 oColor;\n"
     "void main() {\n"
     "    if (uIsPoint != 0) {\n"
@@ -150,6 +172,12 @@ static const char* kFS =
     "        }\n"
     "        if (!keep) discard;\n"
     "    }\n"
+    "    float scalar = vScalar;\n"
+    "    if (uFieldSrc == 1) {\n"
+    "        uint cell = texelFetch(uCellTex, uCellBase + gl_PrimitiveID).r;\n"
+    "        scalar = clamp((texelFetch(uFieldTex, int(cell)).r - uFieldLo)\n"
+    "                       / max(uFieldSpan, 1e-20), 0.0, 1.0);\n"
+    "    }\n"
     "    vec3 base = uColor.rgb;\n"
     "    if (uGradient != 0) {\n"
     "        float v = (uGradient == 1) ? vWorld.x : ((uGradient == 2) ? vWorld.y : vWorld.z);\n"
@@ -160,7 +188,7 @@ static const char* kFS =
     "    }\n"
     "    float shade = 1.0;\n"
     "    if (uScalarMode == 1) {\n"
-    "        float t = clamp(vScalar, 0.0, 1.0);\n"
+    "        float t = clamp(scalar, 0.0, 1.0);\n"
     "        if (t < 0.25)      base = mix(vec3(0.10,0.20,0.80), vec3(0.10,0.80,0.90), t / 0.25);\n"
     "        else if (t < 0.50) base = mix(vec3(0.10,0.80,0.90), vec3(0.20,0.85,0.25), (t - 0.25) / 0.25);\n"
     "        else if (t < 0.75) base = mix(vec3(0.20,0.85,0.25), vec3(0.98,0.85,0.15), (t - 0.50) / 0.25);\n"
@@ -201,6 +229,8 @@ RenderDevice::RenderDevice()
       u_color2_(-1), u_gradient_(-1), u_grad_min_(-1), u_grad_max_(-1), u_shade_(-1),
       u_point_shape_(-1), u_is_point_(-1), u_point_size_(-1), u_alpha_(-1),
       u_scalar_mode_(-1), u_filter_on_(-1), u_filter_lo_(-1), u_filter_hi_(-1),
+      u_field_src_(-1), u_field_lo_(-1), u_field_span_(-1),
+      u_cell_base_(-1), u_node_base_(-1),
       last_frame_ms_(0), frame_start_(0) {
     std::memset(&api_, 0, sizeof(api_));
     version_[0] = renderer_[0] = 0;
@@ -255,6 +285,17 @@ Status RenderDevice::init(gl::ProcResolver resolver) {
     u_filter_on_   = api_.GetUniformLocation(prog_, "uFilterOn");
     u_filter_lo_   = api_.GetUniformLocation(prog_, "uFilterLo");
     u_filter_hi_   = api_.GetUniformLocation(prog_, "uFilterHi");
+    u_field_src_   = api_.GetUniformLocation(prog_, "uFieldSrc");
+    u_field_lo_    = api_.GetUniformLocation(prog_, "uFieldLo");
+    u_field_span_  = api_.GetUniformLocation(prog_, "uFieldSpan");
+    u_cell_base_   = api_.GetUniformLocation(prog_, "uCellBase");
+    u_node_base_   = api_.GetUniformLocation(prog_, "uNodeBase");
+
+    // 采样器固定绑到 3/4/5 号纹理单元，绘制时只换纹理对象
+    api_.UseProgram(prog_);
+    api_.Uniform1i(api_.GetUniformLocation(prog_, "uFieldTex"), 3);
+    api_.Uniform1i(api_.GetUniformLocation(prog_, "uCellTex"), 4);
+    api_.Uniform1i(api_.GetUniformLocation(prog_, "uVNodeTex"), 5);
 
     api_.DeleteShader(vs);
     api_.DeleteShader(fs);
@@ -378,6 +419,40 @@ u64 RenderDevice::index_offset_of(const GeometryHandle& h) const {
     return pool_static_.index_offset_of(h.seg);
 }
 
+// ---------------------------------------------------------------------------
+// 纹理缓冲：场值与索引表放这里。上传后内容不变，切换变量只重新绑定纹理。
+// ---------------------------------------------------------------------------
+bool RenderDevice::create_tbo(const void* data, u64 bytes, gl::GLenum fmt, Tbo& out) {
+    if (!ready_ || !data || bytes == 0) return false;
+    gl::GLuint buf = 0, tex = 0;
+    api_.GenBuffers(1, &buf);
+    if (!buf) return false;
+    api_.BindBuffer(GL_TEXTURE_BUFFER, buf);
+    api_.BufferData(GL_TEXTURE_BUFFER, (gl::GLsizeiptr)bytes, data, GL_STATIC_DRAW);
+    api_.GenTextures(1, &tex);
+    if (!tex) {
+        api_.DeleteBuffers(1, &buf);
+        api_.BindBuffer(GL_TEXTURE_BUFFER, 0);
+        return false;
+    }
+    api_.BindTexture(GL_TEXTURE_BUFFER, tex);
+    api_.TexBuffer(GL_TEXTURE_BUFFER, fmt, buf);
+    api_.BindTexture(GL_TEXTURE_BUFFER, 0);
+    api_.BindBuffer(GL_TEXTURE_BUFFER, 0);
+    out.tex = tex;
+    out.buf = buf;
+    out.bytes = bytes;
+    return true;
+}
+
+void RenderDevice::destroy_tbo(Tbo& t) {
+    if (ready_) {
+        if (t.tex) api_.DeleteTextures(1, &t.tex);
+        if (t.buf) api_.DeleteBuffers(1, &t.buf);
+    }
+    t = Tbo();
+}
+
 Status RenderDevice::create_geometry_shared(const GeometryHandle& src,
                                             const void* indices, u64 index_bytes,
                                             gl::GLenum index_type, GeometryHandle& out) {
@@ -472,6 +547,29 @@ void RenderDevice::draw_styled(const GeometryHandle& h, Primitive prim,
     api_.Uniform1i(u_filter_on_, style.filter_on);
     api_.Uniform1f(u_filter_lo_, style.filter_lo);
     api_.Uniform1f(u_filter_hi_, style.filter_hi);
+    api_.Uniform1i(u_field_src_, style.field_source);
+    api_.Uniform1f(u_field_lo_, style.field_lo);
+    api_.Uniform1f(u_field_span_, style.field_span);
+    api_.Uniform1i(u_cell_base_, (gl::GLint)style.cell_base);
+    api_.Uniform1i(u_node_base_, (gl::GLint)style.node_base);
+
+    // TBO 采样：3 号场值、4 号三角形→单元、5 号顶点→节点。
+    // 这里只换纹理对象，几何与顶点数据完全不动，变量切换是亚毫秒级。
+    if (style.field_source != 0) {
+        if (style.field_tex) {
+            api_.ActiveTexture((gl::GLenum)(GL_TEXTURE0 + 3));
+            api_.BindTexture(GL_TEXTURE_BUFFER, style.field_tex);
+        }
+        if (style.field_source == 1 && style.cell_tex) {
+            api_.ActiveTexture((gl::GLenum)(GL_TEXTURE0 + 4));
+            api_.BindTexture(GL_TEXTURE_BUFFER, style.cell_tex);
+        }
+        if (style.field_source == 2 && style.node_tex) {
+            api_.ActiveTexture((gl::GLenum)(GL_TEXTURE0 + 5));
+            api_.BindTexture(GL_TEXTURE_BUFFER, style.node_tex);
+        }
+        api_.ActiveTexture(GL_TEXTURE0);
+    }
 
     gl::GLenum mode = GL_TRIANGLES;
     if (prim == kPrimLines)  mode = GL_LINES;

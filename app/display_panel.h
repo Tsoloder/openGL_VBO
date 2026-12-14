@@ -37,6 +37,7 @@ private:
     QCheckBox* cb_axes_;
     QCheckBox* cb_entity_color_;
     QCheckBox* cb_colormap_;
+    QComboBox* com_field_;      // 云图变量（cell / node 关联都在这里切）
     QCheckBox* cb_poles_;
     QCheckBox* cb_normals_;
     QCheckBox* cb_filter_;
@@ -44,6 +45,7 @@ private:
     QSlider*   sl_filter_hi_;
     QLabel*    lab_filter_;
     QCheckBox* cb_slice_;
+    QCheckBox* cb_slice_edges_;   // 切片上画单元棱
     QComboBox* com_slice_axis_;
     QSlider*   sl_slice_pos_;
     QLabel*    lab_slice_;
