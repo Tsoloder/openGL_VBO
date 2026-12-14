@@ -153,6 +153,9 @@ typedef std::ptrdiff_t GLsizeiptr;
 #ifndef GL_COLOR_ATTACHMENT0
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #endif
+#ifndef GL_COLOR_ATTACHMENT1
+#define GL_COLOR_ATTACHMENT1 0x8CE1
+#endif
 #ifndef GL_DEPTH_ATTACHMENT
 #define GL_DEPTH_ATTACHMENT 0x8D00
 #endif
@@ -170,6 +173,12 @@ typedef std::ptrdiff_t GLsizeiptr;
 #endif
 #ifndef GL_R32UI
 #define GL_R32UI 0x8236
+#endif
+#ifndef GL_RG32UI
+#define GL_RG32UI 0x823B
+#endif
+#ifndef GL_RG_INTEGER
+#define GL_RG_INTEGER 0x8227
 #endif
 #ifndef GL_R32F
 #define GL_R32F 0x822E
@@ -335,6 +344,8 @@ typedef void      (*PFN_GL_BINDFRAMEBUFFER)(GLenum, GLuint);
 typedef void      (*PFN_GL_FRAMEBUFFERTEXTURE2D)(GLenum, GLenum, GLenum, GLuint, GLint);
 typedef void      (*PFN_GL_FRAMEBUFFERRENDERBUFFER)(GLenum, GLenum, GLenum, GLuint);
 typedef GLenum    (*PFN_GL_CHECKFRAMEBUFFERSTATUS)(GLenum);
+typedef void      (*PFN_GL_DRAWBUFFERS)(GLsizei, const GLenum*);
+typedef void      (*PFN_GL_READBUFFER)(GLenum);
 typedef void      (*PFN_GL_GENRENDERBUFFERS)(GLsizei, GLuint*);
 typedef void      (*PFN_GL_DELETERENDERBUFFERS)(GLsizei, const GLuint*);
 typedef void      (*PFN_GL_BINDRENDERBUFFER)(GLenum, GLuint);
@@ -417,6 +428,8 @@ struct Api {
     PFN_GL_FRAMEBUFFERTEXTURE2D  FramebufferTexture2D;
     PFN_GL_FRAMEBUFFERRENDERBUFFER FramebufferRenderbuffer;
     PFN_GL_CHECKFRAMEBUFFERSTATUS CheckFramebufferStatus;
+    PFN_GL_DRAWBUFFERS           DrawBuffers;
+    PFN_GL_READBUFFER            ReadBuffer;
     PFN_GL_GENRENDERBUFFERS      GenRenderbuffers;
     PFN_GL_DELETERENDERBUFFERS   DeleteRenderbuffers;
     PFN_GL_BINDRENDERBUFFER      BindRenderbuffer;

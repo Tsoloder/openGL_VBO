@@ -283,7 +283,9 @@ private:
     // 选择联动：选中的面用拓扑表把它的边取出来画线，选中边则标出两端点。
     // 没有这张表就只能画整块包围盒，看不出选的是哪个面。
     void rebuild_link_geometry();
-    bool cell_corners(mvw::u32 cell, mvw::u32 out8[8]) const;
+    // 找某个单元的节点坐标（全局），返回节点数；0 表示查不到。
+    // 覆盖显式拓扑（format 0）与结构化索引空间（format 1）。
+    mvw::u32 cell_node_positions(mvw::u32 cell, std::vector<double>& xyz) const;
     // 渲一遍 ID 缓冲（与拾取共用）。调用方随后用 end / read_region 收尾。
     // px/py 非负时先做射线-块筛选：只画光标射线能穿过的块。
     // 1 亿三角形全画一遍要 22 ms，射线通常只穿过 2~4 块，能降到 1~2 ms。
@@ -457,7 +459,8 @@ private:
     // 极性点（需求 §一 13）：长度小于阈值的边的端点
     mvw::GeometryHandle pole_geom_;
     mvw::u32 pole_count_;
-    mvw::GeometryHandle link_geom_;   // 选择联动：选中面的边
+    mvw::GeometryHandle link_geom_;   // 选择联动：选中面的边 / 选中单元的棱
+    mvw::GeometryHandle link_point_geom_;  // 选中单元的角点
     bool   link_dirty_;
     mvw::u32 link_cell_;              // 选中的表面单元号，0xFFFFFFFF 表示没选
     // 面法向量（需求 §一 19）：相机距离变了就重建，长度取下 dist 的比例

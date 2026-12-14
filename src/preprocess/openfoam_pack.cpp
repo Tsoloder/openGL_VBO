@@ -5,6 +5,7 @@
 #include "meshview/import_openfoam.h"
 #include "meshview/pack_io.h"
 #include "meshview/octree.h"
+#include "meshview/quality.h"
 
 #include <cmath>
 #include <cstdio>
@@ -112,6 +113,12 @@ static Status build_cell_topo_block(const OpenFoamMesh& mesh,
         u32 npe = 0;
         auto add_node = [&](u32 g) {
             if (g >= npt) return;
+            // 这里要同时满足两件事，混在一起写会出错：
+            //   1) 块内登记：一个节点只进 nodes 一次，局部号固定；
+            //   2) 单元内去重：同一个节点被相邻面重复引用时不能重复进本单元，
+            //      否则一个四面体会被记成 12 个节点（3 节点 × 4 面），棱模板全对不上。
+            // stamp 是块级标记（同一块里所有单元共用 stamp_id），只能管第 1 件事；
+            // 第 2 件事在单元范围内线性查一次即可，单元节点数最多几十个。
             if (stamp[(size_t)g] != stamp_id) {
                 stamp[(size_t)g] = stamp_id;
                 local[(size_t)g] = (u32)nodes.size();
@@ -120,7 +127,11 @@ static Status build_cell_topo_block(const OpenFoamMesh& mesh,
                                 mesh.points[(size_t)g * 3 + 1],
                                 mesh.points[(size_t)g * 3 + 2]));
             }
-            cell_node_local.push_back(local[(size_t)g]);
+            const u32 ln = local[(size_t)g];
+            const u32 begin = cell_off_local.back();
+            for (u32 q = begin; q < (u32)cell_node_local.size(); ++q)
+                if (cell_node_local[(size_t)q] == ln) return;
+            cell_node_local.push_back(ln);
             ++npe;
         };
         if (use_csr) {
@@ -1016,6 +1027,43 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
             const PackField& pf = extras->fields[fi];
             st = add_one(pf.name, pf.assoc, pf.values);
             if (st != kOk) return st;
+        }
+
+        // ---- 单元质量场（可选，MVW_QUALITY=0 关闭）----
+        // 只有「调用方给了显式 cell_offsets / cell_nodes」时才算：
+        // 体积/畸变/雅可比都依赖单元角点的固定局部顺序（CGNS 顺序），
+        // 只有这条路径保证得了。
+        //   - 结构化索引空间（sgrid）：没有单元表，连接全靠 (i,j,k) 算术推；
+        //   - 从面表反推（derive_cell_faces）：只建了「单元 → 面」的 CSR，
+        //     一个单元的节点是按它所含面的数量拼起来的，没有固定顺序；
+        // 这两条路径都拿不到可用于面表的局部节点顺序，所以不算，也不写空场。
+        // 名字带 __ 前缀是约定：这些是查看器派生出来的量，不是求解器输出的
+        // 物理场，但会出现在变量下拉框里，属于预期行为。
+        bool want_quality = true;
+        if (const char* e = std::getenv("MVW_QUALITY")) {
+            if (e[0] == '0') want_quality = false;
+        }
+        if (want_quality && !sgrid && extras->cell_offsets && extras->cell_nodes &&
+            extras->cell_offsets->size() == (size_t)ncell + 1 &&
+            (u64)extras->cell_nodes->size() >= (u64)(*extras->cell_offsets)[ncell]) {
+            CellQualityFlags qflags;
+            CellQuality q;
+            const Status qs = compute_cell_quality(*extras->cell_offsets,
+                                                   *extras->cell_nodes,
+                                                   mesh.points, qflags, q);
+            if (qs != kOk) {
+                log_warn("单元质量计算失败(%s)，跳过 __volume/__aspect/__skew/__jacobian",
+                         status_name(qs));
+            } else {
+                st = add_one("__volume", kAssocCell, q.volume);
+                if (st != kOk) return st;
+                st = add_one("__aspect", kAssocCell, q.aspect);
+                if (st != kOk) return st;
+                st = add_one("__skew", kAssocCell, q.skew);
+                if (st != kOk) return st;
+                st = add_one("__jacobian", kAssocCell, q.jacobian);
+                if (st != kOk) return st;
+            }
         }
     }
 

@@ -85,6 +85,8 @@ int load_api(Api& api, ProcResolver resolver) {
     MVW_GET(FramebufferTexture2D, PFN_GL_FRAMEBUFFERTEXTURE2D, "glFramebufferTexture2D");
     MVW_GET(FramebufferRenderbuffer, PFN_GL_FRAMEBUFFERRENDERBUFFER, "glFramebufferRenderbuffer");
     MVW_GET(CheckFramebufferStatus, PFN_GL_CHECKFRAMEBUFFERSTATUS, "glCheckFramebufferStatus");
+    MVW_GET(DrawBuffers, PFN_GL_DRAWBUFFERS, "glDrawBuffers");
+    MVW_GET(ReadBuffer, PFN_GL_READBUFFER, "glReadBuffer");
     MVW_GET(GenRenderbuffers, PFN_GL_GENRENDERBUFFERS, "glGenRenderbuffers");
     MVW_GET(DeleteRenderbuffers, PFN_GL_DELETERENDERBUFFERS, "glDeleteRenderbuffers");
     MVW_GET(BindRenderbuffer, PFN_GL_BINDRENDERBUFFER, "glBindRenderbuffer");

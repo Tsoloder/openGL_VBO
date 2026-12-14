@@ -726,6 +726,7 @@ int main(int argc, char** argv) {
     QString selectName;     // --select=<名字>：选中所有同名实体（验证拓扑联动用）
     bool wantCell = false;  // --cell=<n>：高亮某个表面单元的 12 条边
     unsigned wantCellId = 0;
+    bool wantCellPts = false; // --cellpts：连同角点一起画（对应「单元的点」勾选框）
     QString openAfter;      // 运行期加载：等 GL 就绪后再 load，模拟菜单打开
     QString cadPath;        // --cad=<path>：数模 STL，运行时挂到实体树上
     int wantView = -1;      // 标准视角（-1 = 不改）
@@ -782,6 +783,7 @@ int main(int argc, char** argv) {
             wantCell = true;
             continue;
         }
+        if (a == "--cellpts") { wantCellPts = true; continue; }
         if (a.startsWith("--hide=")) { hideName = a.mid(7); continue; }
         if (a.startsWith("--open-after=")) { openAfter = a.mid(13); continue; }
         if (a.startsWith("--cad=")) { cadPath = a.mid(6); continue; }
@@ -965,6 +967,11 @@ int main(int argc, char** argv) {
                      pivotAtPx, pivotAtPy, ok ? "ok" : "miss");
     }
     if (wantCell) view->set_link_cell(wantCellId);
+    if (wantCellPts) {
+        DisplayOptions o = view->options();
+        o.pick_mask |= kPickCellEdge | kPickCellPoint;
+        view->set_options(o);
+    }
     if (wantDrop >= 0) {
         const int to = (wantDropTo >= wantDrop) ? wantDropTo : wantDrop;
         int okn = 0;
@@ -990,26 +997,31 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[defrag] -> %s\n", ok ? "ok" : "fail");
         view->print_pool_report();
     }
+    // 拾取类命令必须等 GL 起来之后再跑：picker 在 initializeGL 里创建，
+    // 早于窗口显示时 pick_at / pick_scan 一律返回失败（早期版本这里一直是
+    // “全 miss”，看起来像拾取坏了，其实是时序问题）。丢到事件循环里跑即可。
     if (wantScan) {
-        // 同一位置扫两遍：只选线，与面+线。对比就能看出线到底进没进 ID 缓冲。
-        const int masks[2] = { kPickEdge, kPickFace | kPickEdge };
-        for (int m = 0; m < 2; ++m) {
-            DisplayOptions o = view->options();
-            o.pick_mask = masks[m];
-            o.show_faces = true;
-            o.show_edges = true;
-            o.face_mode = kFaceSolidWire;
-            view->set_options(o);
-            view->reset_view();
-            view->render_once();     // last_reqs_ 要有值，否则 ID 渲染不提交任何块
-            std::fprintf(stderr, "[scan] mask=%d\n", masks[m]);
-            view->pick_scan(scanPx, scanPy, scanR);
-        }
+        QTimer::singleShot(800, [view, scanPx, scanPy, scanR]() {
+            // 同一位置扫两遍：只选线，与面+线。对比就能看出线到底进没进 ID 缓冲。
+            const int masks[2] = { kPickEdge, kPickFace | kPickEdge };
+            for (int m = 0; m < 2; ++m) {
+                DisplayOptions o = view->options();
+                o.pick_mask = masks[m];
+                o.show_faces = true;
+                o.show_edges = true;
+                o.face_mode = kFaceSolidWire;
+                view->set_options(o);
+                view->reset_view();
+                view->render_once();   // last_reqs_ 要有值，否则 ID 渲染不提交任何块
+                std::fprintf(stderr, "[scan] mask=%d\n", masks[m]);
+                view->pick_scan(scanPx, scanPy, scanR);
+            }
+        });
     }
     if (wantView >= 0) view->set_standard_view(wantView);
     if (!shotDir.isEmpty()) run_shot_mode(view, shotDir, wantView, wantPivot ? pivotXYZ : 0);
     else if (benchFrames > 0) run_bench(view, benchFrames);
-    else if (pickTest) run_pick_test(view);
+    else if (pickTest) QTimer::singleShot(400, [view]() { run_pick_test(view); });
 
     // 运行期加载（与菜单“打开 .mvpack…”同一条路径）：GL 初始化完成后再 load，
     // 走 makeCurrent / build_scene / update 那一支，用来回归这个分支。

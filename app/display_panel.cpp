@@ -197,7 +197,8 @@ void DisplayPanel::build_ui() {
     });
     QLabel* hint = new QLabel(QString::fromUtf8(
         "面 / 线 / 点走 GPU ID 缓冲，拾到单条线、单个四边形；只勾线时会穿过面拾到线。"
-        "勾「小单元」时可以点选或框选切片上的内部单元。"), gPick);
+        "勾「小单元」可点选或框选切片上的内部单元；"
+        "勾「单元的边 / 单元的点」后，点中一个单元会高亮它的棱或角点。"), gPick);
     hint->setWordWrap(true);
     hint->setStyleSheet("color:#888;");
     lPick->addWidget(hint);

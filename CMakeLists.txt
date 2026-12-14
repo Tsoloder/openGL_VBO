@@ -25,6 +25,7 @@ add_library(meshview_core STATIC
     src/geom/octree.cpp
     src/geom/lod.cpp
     src/geom/edge_lines.cpp
+    src/geom/quality.cpp
     src/select/selection.cpp
     src/select/bvh.cpp
     src/select/stats.cpp

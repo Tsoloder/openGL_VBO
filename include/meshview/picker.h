@@ -4,14 +4,21 @@
 // BVH；而"透过线框面拾取""单元级选择"要求的是像素级的最近图元。离屏渲染一遍 ID
 // 是最直接的做法：谁最后写进这个像素，谁就是用户看到的东西。
 //
-// 编码（32 位，RGBA8 小端）：
-//   bit 30-31  kind   1=面 2=线 3=点，0 表示空像素
-//   bit 18-29  block  块号，12 位（4096 块）
-//   bit  0-17  prim   块内图元号（gl_PrimitiveID），18 位
+// 编码（64 位，两个 u32 分量，GL_RG32UI 整数附件）：
+//   lo = (kind << 30) | (prim & 0x3FFFFFFF)    kind 1=面 2=线 3=点，0 表示空像素
+//   hi = block                                块号，32 位
+//
+// 为什么从 32 位（RGBA8）改成 64 位：原来 kind 2 位 + 块号 12 位 + 图元号 18 位，
+// 块号只有 4096 个槽位。按每块 4 万单元切分，1 亿单元要 2500 块，再乘上
+// 「块号 × 8 + BC 组号」的编码就溢出了，只能整体退化成块级拾取。
+// 现在块号是完整的 32 位、图元号 30 位，两个字段都留了三个数量级余量，
+// 代价是每像素多 4 字节读回（只读光标邻域，可以忽略）。
 //
 // 注意：
 //   1. QOpenGLWidget 的默认帧缓冲不是 0，必须保存并恢复 GL_FRAMEBUFFER_BINDING。
 //   2. GL_DITHER 会把 id 的字节值搅掉，渲染期间必须关掉。
+//   3. 整数附件不能走浮点清屏与浮点读回，清屏值仍是 0，但读回要用
+//      GL_RG_INTEGER + GL_UNSIGNED_INT。
 #pragma once
 
 #include "meshview/types.h"
@@ -32,7 +39,7 @@ enum PickGeomKind {
 struct PickHitId {
     bool hit;
     int  kind;     // PickGeomKind
-    u32  block;
+    u32  block;    // 块号（调用方可能在里面编了 BC 组号）
     u32  prim;     // 块内图元序号：面=三角形号，线=线段号，点=顶点号
     f32  depth;    // 窗口坐标深度 0..1，用来与块级命中比远近
     PickHitId();
@@ -70,7 +77,8 @@ public:
 
     // 读回一整个矩形（窗口坐标，原点左上），返回去重前的 id 列表。
     // 框选靠它：真正被框住的像素才算命中，不再是包围盒相交。
-    bool   read_region(int x, int y, int w, int h, std::vector<u32>& ids);
+    // 每个元素是 (block << 32) | (kind << 30 | prim)，与 PickHitId 的字段一一对应。
+    bool   read_region(int x, int y, int w, int h, std::vector<u64>& ids);
 private:
     Picker(const Picker&);
     Picker& operator=(const Picker&);
@@ -86,6 +94,7 @@ private:
     bool       cull_faces_;
     gl::GLuint fbo_;
     gl::GLuint color_tex_;
+    gl::GLuint color_tex2_;
     gl::GLuint depth_rb_;
     int        width_;
     int        height_;

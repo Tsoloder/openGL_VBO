@@ -24,16 +24,21 @@ static const char* kPickFS =
     "#version 330 core\n"
     "uniform int uKind;\n"
     "uniform int uBlock;\n"
-    "out vec4 oColor;\n"
+    "layout(location=0) out vec4 oLo;\n"
+    "layout(location=1) out vec4 oHi;\n"
     "void main() {\n"
-    "    uint id = (uint(uKind) << 30u)\n"
-    "            | ((uint(uBlock) & 0xFFFu) << 18u)\n"
-    "            | (uint(gl_PrimitiveID) & 0x3FFFFu);\n"
-    "    oColor = vec4(float(id & 0xFFu),\n"
-    "                  float((id >> 8u) & 0xFFu),\n"
-    "                  float((id >> 16u) & 0xFFu),\n"
-    "                  float((id >> 24u) & 0xFFu)) / 255.0;\n"
+    "    uint lo = (uint(uKind) << 30u) | (uint(gl_PrimitiveID) & 0x3FFFFFFFu);\n"
+    "    uint hi = uint(uBlock);\n"
+    "    oLo = vec4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu),\n"
+    "               float((lo >> 16u) & 0xFFu), float((lo >> 24u) & 0xFFu)) / 255.0;\n"
+    "    oHi = vec4(float(hi & 0xFFu), float((hi >> 8u) & 0xFFu),\n"
+    "               float((hi >> 16u) & 0xFFu), float((hi >> 24u) & 0xFFu)) / 255.0;\n"
     "}\n";
+
+// 把读回的 4 个字节拼成一个 u32
+static inline u32 id_word(const unsigned char* p) {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
 
 static gl::GLuint pick_compile(const gl::Api& gl, gl::GLenum type, const char* src) {
     gl::GLuint s = gl.CreateShader(type);
@@ -54,7 +59,7 @@ static gl::GLuint pick_compile(const gl::Api& gl, gl::GLenum type, const char* s
 // ---------------------------------------------------------------------------
 Picker::Picker()
     : api_ok_(false), ready_(false), in_pass_(false), cull_faces_(false),
-      fbo_(0), color_tex_(0), depth_rb_(0), width_(0), height_(0),
+      fbo_(0), color_tex_(0), color_tex2_(0), depth_rb_(0), width_(0), height_(0),
       prog_(0), u_mvp_(-1), u_origin_(-1), u_extent_(-1), u_kind_(-1), u_block_(-1),
       prev_fbo_(0) {
     std::memset(&api_, 0, sizeof(api_));
@@ -104,6 +109,7 @@ Status Picker::init(const gl::Api& api) {
 void Picker::release_target() {
     if (!api_ok_) return;
     if (depth_rb_) { api_.DeleteRenderbuffers(1, &depth_rb_); depth_rb_ = 0; }
+    if (color_tex2_) { api_.DeleteTextures(1, &color_tex2_); color_tex2_ = 0; }
     if (color_tex_) { api_.DeleteTextures(1, &color_tex_); color_tex_ = 0; }
     if (fbo_) { api_.DeleteFramebuffers(1, &fbo_); fbo_ = 0; }
     width_ = height_ = 0;
@@ -133,6 +139,19 @@ Status Picker::ensure_target(int w, int h) {
     api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     api_.BindTexture(GL_TEXTURE_2D, 0);
 
+    // 第二张同规格的附件装 64 位 ID 的高半字（块号）。
+    // 为什么不用 RG32UI 整数附件：这台机器的驱动上 glTexImage2D(GL_RG32UI)
+    // 直接报 GL_INVALID_OPERATION(0x502)，帧缓冲随后 INCOMPLETE_ATTACHMENT。
+    // 两张 RGBA8 是 GL 3.3 里最保守的写法，代价只是多一次 ReadPixels。
+    api_.GenTextures(1, &color_tex2_);
+    api_.BindTexture(GL_TEXTURE_2D, color_tex2_);
+    api_.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    api_.BindTexture(GL_TEXTURE_2D, 0);
+
     api_.GenRenderbuffers(1, &depth_rb_);
     api_.BindRenderbuffer(GL_RENDERBUFFER, depth_rb_);
     api_.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
@@ -145,7 +164,12 @@ Status Picker::ensure_target(int w, int h) {
     api_.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
     api_.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
     api_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex_, 0);
+    api_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, color_tex2_, 0);
     api_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb_);
+    // 片元着色器写两个位置。GL 3.3 的默认绘制缓冲只有 ATTACHMENT0，
+    // 不显式打开的话高半字根本不会落盘，读回来永远是 0。
+    const gl::GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+    api_.DrawBuffers(2, bufs);
     const gl::GLenum st = api_.CheckFramebufferStatus(GL_FRAMEBUFFER);
     api_.BindFramebuffer(GL_FRAMEBUFFER, (gl::GLuint)prev);
 
@@ -196,7 +220,7 @@ void Picker::submit(const GeometryHandle& h, Primitive prim, int kind, u32 block
     api_.Uniform3f(u_origin_, h.origin.x, h.origin.y, h.origin.z);
     api_.Uniform3f(u_extent_, h.extent.x, h.extent.y, h.extent.z);
     api_.Uniform1i(u_kind_, kind);
-    api_.Uniform1i(u_block_, (int)(block & 0xFFFu));
+    api_.Uniform1i(u_block_, (int)block);
 
     gl::GLenum mode = GL_TRIANGLES;
     if (prim == kPrimLines)  mode = GL_LINES;
@@ -247,21 +271,25 @@ bool Picker::end(int px, int py, PickHitId& out) {
         return false;
     }
 
-    unsigned char rgba[4] = { 0, 0, 0, 0 };
+    unsigned char lo4[4] = { 0, 0, 0, 0 };
+    unsigned char hi4[4] = { 0, 0, 0, 0 };
     float depth = 1.0f;
     api_.PixelStorei(GL_PACK_ALIGNMENT, 1);
     // GL 原点在左下，窗口坐标原点在左上
-    api_.ReadPixels(px, height_ - 1 - py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    api_.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    api_.ReadPixels(px, height_ - 1 - py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, lo4);
+    api_.ReadBuffer(GL_COLOR_ATTACHMENT1);
+    api_.ReadPixels(px, height_ - 1 - py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hi4);
     api_.ReadPixels(px, height_ - 1 - py, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
     restore_state();
 
-    const u32 id = (u32)rgba[0] | ((u32)rgba[1] << 8) | ((u32)rgba[2] << 16) | ((u32)rgba[3] << 24);
-    if (id == 0) return false;
+    const u32 lo = id_word(lo4);
+    if (lo == 0) return false;
 
     out.hit = true;
-    out.kind = (int)((id >> 30) & 0x3u);
-    out.block = (id >> 18) & 0xFFFu;
-    out.prim = id & 0x3FFFFu;
+    out.kind = (int)((lo >> 30) & 0x3u);
+    out.block = id_word(hi4);
+    out.prim = lo & 0x3FFFFFFFu;
     out.depth = depth;
     return out.kind != 0;
 }
@@ -286,10 +314,12 @@ bool Picker::end_near(int px, int py, int r, PickHitId& out) {
     if (y0 + h > height_) h = height_ - y0;
     if (w <= 0 || h <= 0) { restore_state(); return false; }
 
-    std::vector<unsigned char> rgba;
+    std::vector<unsigned char> lo4;
+    std::vector<unsigned char> hi4;
     std::vector<float> depth;
     try {
-        rgba.assign((size_t)w * (size_t)h * 4, 0);
+        lo4.assign((size_t)w * (size_t)h * 4, 0);
+        hi4.assign((size_t)w * (size_t)h * 4, 0);
         depth.assign((size_t)w * (size_t)h, 1.0f);
     } catch (...) {
         restore_state();
@@ -298,7 +328,10 @@ bool Picker::end_near(int px, int py, int r, PickHitId& out) {
 
     api_.PixelStorei(GL_PACK_ALIGNMENT, 1);
     const int gy = height_ - y0 - h;      // GL 原点在左下
-    api_.ReadPixels(x0, gy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, &rgba[0]);
+    api_.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    api_.ReadPixels(x0, gy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, &lo4[0]);
+    api_.ReadBuffer(GL_COLOR_ATTACHMENT1);
+    api_.ReadPixels(x0, gy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, &hi4[0]);
     api_.ReadPixels(x0, gy, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, &depth[0]);
     restore_state();
 
@@ -315,14 +348,13 @@ bool Picker::end_near(int px, int py, int r, PickHitId& out) {
 
                 const size_t row = (size_t)(h - 1 - wy);
                 const size_t k = row * (size_t)w + (size_t)gx;
-                const u32 id = (u32)rgba[k * 4 + 0] | ((u32)rgba[k * 4 + 1] << 8)
-                             | ((u32)rgba[k * 4 + 2] << 16) | ((u32)rgba[k * 4 + 3] << 24);
-                if (id == 0) continue;
+                const u32 lo = id_word(&lo4[k * 4]);
+                if (lo == 0) continue;
 
                 out.hit = true;
-                out.kind = (int)((id >> 30) & 0x3u);
-                out.block = (id >> 18) & 0xFFFu;
-                out.prim = id & 0x3FFFFu;
+                out.kind = (int)((lo >> 30) & 0x3u);
+                out.block = id_word(&hi4[k * 4]);
+                out.prim = lo & 0x3FFFFFFFu;
                 out.depth = depth[k];
                 return out.kind != 0;
             }
@@ -331,7 +363,7 @@ bool Picker::end_near(int px, int py, int r, PickHitId& out) {
     return false;
 }
 
-bool Picker::read_region(int x, int y, int w, int h, std::vector<u32>& ids) {
+bool Picker::read_region(int x, int y, int w, int h, std::vector<u64>& ids) {
     ids.clear();
     if (!ready_ || !in_pass_) return false;
 
@@ -342,22 +374,28 @@ bool Picker::read_region(int x, int y, int w, int h, std::vector<u32>& ids) {
     if (y + h > height_) h = height_ - y;
     if (w <= 0 || h <= 0) { restore_state(); return false; }
 
-    std::vector<unsigned char> buf;
+    std::vector<unsigned char> lo4;
+    std::vector<unsigned char> hi4;
     try {
-        buf.assign((size_t)w * (size_t)h * 4, 0);
+        lo4.assign((size_t)w * (size_t)h * 4, 0);
+        hi4.assign((size_t)w * (size_t)h * 4, 0);
     } catch (...) {
         restore_state();
         return false;
     }
     api_.PixelStorei(GL_PACK_ALIGNMENT, 1);
-    api_.ReadPixels(x, height_ - y - h, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+    const int gy = height_ - y - h;
+    api_.ReadBuffer(GL_COLOR_ATTACHMENT0);
+    api_.ReadPixels(x, gy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, lo4.data());
+    api_.ReadBuffer(GL_COLOR_ATTACHMENT1);
+    api_.ReadPixels(x, gy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, hi4.data());
     restore_state();
 
     ids.reserve((size_t)w * (size_t)h);
-    for (size_t i = 0; i + 3 < buf.size(); i += 4) {
-        const u32 id = (u32)buf[i] | ((u32)buf[i + 1] << 8)
-                     | ((u32)buf[i + 2] << 16) | ((u32)buf[i + 3] << 24);
-        if (id != 0) ids.push_back(id);
+    for (size_t i = 0; i + 3 < lo4.size(); i += 4) {
+        const u32 lo = id_word(&lo4[i]);
+        if (lo == 0) continue;
+        ids.push_back(((u64)id_word(&hi4[i]) << 32) | (u64)lo);
     }
     return true;
 }

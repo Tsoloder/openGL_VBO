@@ -13,6 +13,7 @@
 #include "meshview/scheduler.h"
 #include "meshview/import_openfoam.h"
 #include "meshview/import_cgns.h"
+#include "meshview/quality.h"
 
 #include <cstdio>
 #include <cstring>
@@ -900,6 +901,27 @@ static void test_field_and_cell_topo() {
         if (v) CHECK(std::fabs((double)v[0] - 42.0) < 1e-6);
     }
 
+    // 单元质量场：给了显式 cell_offsets/cell_nodes 就应自动附上四条派生场
+    {
+        const char* qn[4] = { "__volume", "__aspect", "__skew", "__jacobian" };
+        for (int qi = 0; qi < 4; ++qi) {
+            const FieldRecord* qf = rd.find_field(qn[qi]);
+            CHECK(qf != 0);
+            if (qf) {
+                CHECK_EQ(qf->assoc, kAssocCell);
+                CHECK_EQ(qf->count, 1);
+            }
+        }
+        bool vol_ok = false;
+        for (u32 i = 0; i < rd.field_count(); ++i) {
+            const FieldRecord* qr = rd.field(i);
+            if (!qr || std::strcmp(qr->name, "__volume") != 0) continue;
+            const float* v = (const float*)rd.field_data(i);
+            if (v) vol_ok = std::fabs((double)v[0] - 1.0) < 1e-6;
+        }
+        CHECK(vol_ok);       // 单位立方体的体积必须是 1
+    }
+
     // 单元拓扑记录
     u32 topo_rec = 0xFFFFFFFFu;
     u32 face0 = 0xFFFFFFFFu;
@@ -980,6 +1002,152 @@ static void test_field_and_cell_topo() {
 }
 
 // ---------------------------------------------------------------------------
+// 单元质量指标：单位立方体、节点交换（翻转）、单位四面体、未知单元类型
+// ---------------------------------------------------------------------------
+static bool near_rel(f64 a, f64 b, f64 rel) {
+    const f64 d = std::fabs(a - b);
+    const f64 m = std::fabs(a) > std::fabs(b) ? std::fabs(a) : std::fabs(b);
+    return d <= rel * m + 1e-12;
+}
+
+// 单单元用例：nodes 是单元节点号，pts 是 3*节点数的坐标
+static Status quality_one_cell(const std::vector<u32>& nodes,
+                               const std::vector<f64>& pts,
+                               CellQuality& q) {
+    std::vector<u32> off;
+    off.push_back(0);
+    off.push_back((u32)nodes.size());
+    CellQualityFlags f;
+    return compute_cell_quality(off, nodes, pts, f, q);
+}
+
+static void test_cell_quality() {
+    std::printf("[quality]\n");
+
+    // 单位立方体。CGNS 顺序：底面 0..3 逆时针，顶面 4..7 与底面一一对应
+    const f64 cube[8][3] = {
+        { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
+        { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 }
+    };
+    std::vector<f64> cp;
+    std::vector<u32> cn;
+    for (u32 i = 0; i < 8; ++i) {
+        cp.push_back(cube[i][0]);
+        cp.push_back(cube[i][1]);
+        cp.push_back(cube[i][2]);
+        cn.push_back(i);
+    }
+
+    CellQuality q;
+    CHECK_EQ(quality_one_cell(cn, cp, q), (int)kOk);
+    CHECK_EQ(q.volume.size(), 1u);
+    CHECK_EQ(q.aspect.size(), 1u);
+    CHECK_EQ(q.skew.size(), 1u);
+    CHECK_EQ(q.jacobian.size(), 1u);
+    if (q.volume.size() == 1 && q.aspect.size() == 1 &&
+        q.skew.size() == 1 && q.jacobian.size() == 1) {
+        std::printf("  cube vol=%.6f asp=%.6f skew=%.6f jac=%.6f\n",
+                    (double)q.volume[0], (double)q.aspect[0],
+                    (double)q.skew[0], (double)q.jacobian[0]);
+        CHECK(near_rel(q.volume[0], 1.0, 1e-6));
+        CHECK(near_rel(q.aspect[0], 1.0, 1e-6));
+        CHECK(near_rel(q.skew[0], 0.0, 1e-6));          // 六个面全是直角
+        CHECK(near_rel(q.jacobian[0], 1.0, 1e-6));      // 归一化后应为 1
+        CHECK(q.jacobian[0] > 0.0);
+    }
+
+    // 同一立方体平移离开原点：体积必须还是 1（面表绕序不一致时这里会算错）
+    {
+        std::vector<f64> tp(cp);
+        for (size_t i = 0; i + 2 < tp.size(); i += 3) {
+            tp[i] += 10.0; tp[i + 1] += 20.0; tp[i + 2] += 30.0;
+        }
+        CellQuality qt;
+        CHECK_EQ(quality_one_cell(cn, tp, qt), (int)kOk);
+        if (qt.volume.size() == 1) {
+            std::printf("  moved cube vol=%.6f\n", (double)qt.volume[0]);
+            CHECK(near_rel(qt.volume[0], 1.0, 1e-6));
+        }
+    }
+
+    // 交换底面两个节点 → 单元被拧成翻转形态，雅可比必须转负或明显变小
+    {
+        std::vector<u32> fn(cn);
+        const u32 t = fn[1]; fn[1] = fn[3]; fn[3] = t;
+        CellQuality qf;
+        CHECK_EQ(quality_one_cell(fn, cp, qf), (int)kOk);
+        if (qf.jacobian.size() == 1) {
+            std::printf("  flipped jac=%.6f vol=%.6f\n",
+                        (double)qf.jacobian[0], (double)qf.volume[0]);
+            CHECK(qf.jacobian[0] <= 0.0 || qf.jacobian[0] < 0.5);
+            CHECK(qf.volume[0] >= 0.0f);      // 取绝对值，不会出现负体积
+        }
+    }
+
+    // 单位四面体：顶点在原点，体积 1/6
+    {
+        const f64 tet[4][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+        std::vector<f64> tp;
+        std::vector<u32> tn;
+        for (u32 i = 0; i < 4; ++i) {
+            tp.push_back(tet[i][0]);
+            tp.push_back(tet[i][1]);
+            tp.push_back(tet[i][2]);
+            tn.push_back(i);
+        }
+        CellQuality qt;
+        CHECK_EQ(quality_one_cell(tn, tp, qt), (int)kOk);
+        if (qt.volume.size() == 1) {
+            std::printf("  tet vol=%.6f asp=%.6f skew=%.6f jac=%.6f\n",
+                        (double)qt.volume[0], (double)qt.aspect[0],
+                        (double)qt.skew[0], (double)qt.jacobian[0]);
+            CHECK(near_rel(qt.volume[0], 1.0 / 6.0, 1e-6));
+            // 六条边：三条直角边长 1、三条斜边 √2
+            CHECK(near_rel(qt.aspect[0], 1.4142135623730951, 1e-6));
+            CHECK(qt.skew[0] == 0.0f);        // 非六面体不定义畸变
+            CHECK(qt.jacobian[0] == 0.0f);    // 非六面体不定义雅可比
+        }
+    }
+
+    // 不在原点的四面体：体积仍是 1/6
+    {
+        const f64 tet[4][3] = { { 1, 1, 1 }, { 2, 1, 1 }, { 1, 2, 1 }, { 1, 1, 2 } };
+        std::vector<f64> tp;
+        std::vector<u32> tn;
+        for (u32 i = 0; i < 4; ++i) {
+            tp.push_back(tet[i][0]);
+            tp.push_back(tet[i][1]);
+            tp.push_back(tet[i][2]);
+            tn.push_back(i);
+        }
+        CellQuality qt;
+        CHECK_EQ(quality_one_cell(tn, tp, qt), (int)kOk);
+        if (qt.volume.size() == 1)
+            CHECK(near_rel(qt.volume[0], 1.0 / 6.0, 1e-6));
+    }
+
+    // 不认识的单元类型（7 节点）→ 四项全 0，但不是未初始化内存
+    {
+        std::vector<f64> tp;
+        std::vector<u32> tn;
+        for (u32 i = 0; i < 7; ++i) {
+            tp.push_back((f64)i);
+            tp.push_back(0.0);
+            tp.push_back(0.0);
+            tn.push_back(i);
+        }
+        CellQuality qu;
+        CHECK_EQ(quality_one_cell(tn, tp, qu), (int)kOk);
+        if (qu.volume.size() == 1) {
+            CHECK(qu.volume[0] == 0.0f);
+            CHECK(qu.aspect[0] == 0.0f);
+            CHECK(qu.skew[0] == 0.0f);
+            CHECK(qu.jacobian[0] == 0.0f);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     setvbuf(stdout, 0, _IONBF, 0);   // 崩溃时也能看到最后跑到哪一项
     std::printf("=== meshview core tests ===\n");
@@ -998,6 +1166,7 @@ int main() {
     test_cgns_structured();
     test_cgns_poly();
     test_field_and_cell_topo();
+    test_cell_quality();
 
     std::printf("----------------------------\n");
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);

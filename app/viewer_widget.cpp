@@ -31,13 +31,11 @@ static void* qt_proc_resolver(const char* name) {
 
 static const float kFovY = 50.0f;
 static const float kTanHalf = 0.46630766f;   // tan(50/2)
-// 拾取的块号字段只有 12 位（0..4095）。每块的面组数乘块数不能超过 4096：
-// 512 块 × 8 组刚好占满。以前是 16 组，所以超过 256 块就得关掉编码，
-// 面级拾取退化成块级。现在块内最多 7 个面组（6 方向面 + interior），8 够用。
+// 拾取 ID 是 64 位（RG32UI 两个 u32）：低半字是 kind(2) + 图元号(30)，
+// 高半字是块号(32)。块号字段不再受 12 位限制，所以「块号 × 8 + BC 组号」
+// 这套编码可以一直开着，多大规模都不用退化成块级拾取。
 static const mvw::u32 kPickGroupsPerBlock = 8;
-static const mvw::u32 kPickMaxGroupsPerBlock = 7;  // 7×512-1=4094，留 0xFFF 给切片面
-static const mvw::u32 kPickMaxBlocks = 4096 / kPickGroupsPerBlock;
-static const mvw::u32 kPickSliceBlock = 0xFFFu;    // 切片面的保留块号
+static const mvw::u32 kPickSliceBlock = 0xFFFFFFFFu;   // 切片面的保留块号
 
 // ---------------------------------------------------------------------------
 DisplayOptions::DisplayOptions()
@@ -559,13 +557,9 @@ bool ViewerWidget::build_scene() {
     build_block_boxes();
     if (slice_on_) rebuild_slice();   // 包晚到时切片要补建
     build_poles();                    // 极性点也在这里算一次
-    // BC 编码开关：块号 * 16 + BC 能塞进拾取的 12 位块号字段才开
-    {
-        bool ok = nb <= kPickMaxBlocks;
-        for (size_t i = 0; ok && i < geoms_.size(); ++i)
-            if (geoms_[i].faces.size() > kPickMaxGroupsPerBlock) ok = false;
-        pick_bc_encode_ = ok;
-    }
+    // BC 编码：块号 × 8 + 面组号。64 位拾取里块号占满 32 位，不再需要
+    // 「块数 / 面组数超了就把编码关掉」这种降级，恒开。
+    pick_bc_encode_ = true;
     {
         // 诊断：哪些块没有边几何（会表现为画面上成片缺线）
         int no_edge = 0, no_face = 0;
@@ -726,8 +720,10 @@ void ViewerWidget::release_all_geometry() {
 
     // 临时几何也一起清：VAO 先删，再让池把段表整体作废
     dev_.destroy_geometry(slice_geom_);
+    dev_.destroy_geometry(slice_edge_geom_);
     dev_.destroy_geometry(slice_sel_geom_);
     dev_.destroy_geometry(link_geom_);
+    dev_.destroy_geometry(link_point_geom_);
     dev_.destroy_geometry(normal_geom_);
     dev_.destroy_geometry(pole_geom_);
     dev_.pool_scratch().reset();
@@ -1854,6 +1850,7 @@ void ViewerWidget::print_topology_report() const {
 // 面/线/点这类实体不走这里：它们直接在 draw_frame 里换成高亮色重绘自身。
 void ViewerWidget::rebuild_link_geometry() {
     dev_.destroy_geometry(link_geom_);
+    dev_.destroy_geometry(link_point_geom_);
     if (!pack_.valid() || scene_box_.empty()) return;
     if (link_cell_ == 0xFFFFFFFFu) return;
 
@@ -1862,72 +1859,81 @@ void ViewerWidget::rebuild_link_geometry() {
     f64 ext[3] = { ex.x, ex.y, ex.z };
     for (int k = 0; k < 3; ++k) if (ext[k] < 1e-9) ext[k] = 1e-9;
 
+    // 节点位置从包内单元拓扑取：显式（format 0）与结构化索引空间（format 1）都覆盖。
+    std::vector<f64> xyz;
+    const u32 npe = cell_node_positions(link_cell_, xyz);
+    if (npe < 2) return;
+
     std::vector<u16> verts;
     std::vector<u32> idx;
     std::map<u64, u32> vmap;
-
-    // 单元高亮：把选中表面单元的 12 条边画出来。
-    // 8 个角点是全局节点号，靠 header 的 dim / origin / grid_cell 还原坐标
-    // （均匀结构网格；grid_cell<=0 的非均匀网格这里不画，不猜）。
-    if (link_cell_ != 0xFFFFFFFFu) {
-        u32 c8[8];
-        if (cell_corners(link_cell_, c8)) {
-            const FileHeader& hh = pack_.header();
-            const u32 nx1 = hh.dim[0] + 1;
-            const u32 ny1 = hh.dim[1] + 1;
-            if (nx1 > 1 && ny1 > 1 && hh.grid_cell > 0.0) {
-                f64 P[8][3];
-                bool okc = true;
-                for (int d = 0; d < 8; ++d) {
-                    const u32 n = c8[d];
-                    if (n == 0xFFFFFFFFu) { okc = false; break; }
-                    const u32 ii = n % nx1;
-                    const u32 jj = (n / nx1) % ny1;
-                    const u32 kk = n / (nx1 * ny1);
-                    P[d][0] = hh.grid_origin[0] + (f64)ii * hh.grid_cell;
-                    P[d][1] = hh.grid_origin[1] + (f64)jj * hh.grid_cell;
-                    P[d][2] = hh.grid_origin[2] + (f64)kk * hh.grid_cell;
-                }
-                if (okc) {
-                    static const int kHexEdges[12][2] = {
-                        {0,1},{2,3},{4,5},{6,7},
-                        {0,2},{1,3},{4,6},{5,7},
-                        {0,4},{1,5},{2,6},{3,7}
-                    };
-                    u32 vi8[8];
-                    for (int d = 0; d < 8; ++d) {
-                        const u16 qx = (u16)((P[d][0] - mn.x) / ext[0] * 65535.0 + 0.5);
-                        const u16 qy = (u16)((P[d][1] - mn.y) / ext[1] * 65535.0 + 0.5);
-                        const u16 qz = (u16)((P[d][2] - mn.z) / ext[2] * 65535.0 + 0.5);
-                        const u64 key = ((u64)qx << 32) | ((u64)qy << 16) | (u64)qz;
-                        std::map<u64, u32>::iterator it = vmap.find(key);
-                        if (it == vmap.end()) {
-                            vi8[d] = (u32)(verts.size() / 4);
-                            vmap[key] = vi8[d];
-                            verts.push_back(qx); verts.push_back(qy); verts.push_back(qz);
-                            verts.push_back(0);
-                        } else {
-                            vi8[d] = it->second;
-                        }
-                    }
-                    for (int e = 0; e < 12; ++e) {
-                        idx.push_back(vi8[kHexEdges[e][0]]);
-                        idx.push_back(vi8[kHexEdges[e][1]]);
-                    }
-                }
-            }
+    std::vector<u32> vids(npe, 0);
+    for (u32 d = 0; d < npe; ++d) {
+        const u16 qx = (u16)((xyz[(size_t)d * 3 + 0] - mn.x) / ext[0] * 65535.0 + 0.5);
+        const u16 qy = (u16)((xyz[(size_t)d * 3 + 1] - mn.y) / ext[1] * 65535.0 + 0.5);
+        const u16 qz = (u16)((xyz[(size_t)d * 3 + 2] - mn.z) / ext[2] * 65535.0 + 0.5);
+        const u64 key = ((u64)qx << 32) | ((u64)qy << 16) | (u64)qz;
+        std::map<u64, u32>::iterator it = vmap.find(key);
+        if (it == vmap.end()) {
+            vids[d] = (u32)(verts.size() / 4);
+            vmap[key] = vids[d];
+            verts.push_back(qx); verts.push_back(qy); verts.push_back(qz);
+            verts.push_back(0);
+        } else {
+            vids[d] = it->second;
         }
     }
 
-    if (idx.empty()) return;
-    if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
-                                    idx.data(), (u64)idx.size() * 4,
-                                    GL_UNSIGNED_INT, link_geom_) != kOk)
-        return;
-    link_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
-    link_geom_.extent = Vec3f((f32)ext[0], (f32)ext[1], (f32)ext[2]);
-    std::fprintf(stderr, "[link] 单元 %u 高亮 %zu 条棱\n",
-                 (unsigned)link_cell_, idx.size() / 2);
+    // 单元棱按节点数取模板。多面体（npe 不在表里）只画角点。
+    static const int kTetE[6][2] = { {0,1},{0,2},{0,3},{1,2},{1,3},{2,3} };
+    static const int kPyraE[8][2] = { {0,1},{1,2},{2,3},{3,0},{0,4},{1,4},{2,4},{3,4} };
+    static const int kPentaE[9][2] = { {0,1},{1,2},{2,0},{3,4},{4,5},{5,3},{0,3},{1,4},{2,5} };
+    static const int kHexE[12][2] = {
+        {0,1},{2,3},{4,5},{6,7},{0,2},{1,3},
+        {4,6},{5,7},{0,4},{1,5},{2,6},{3,7}
+    };
+    const int (*edges)[2] = 0;
+    int nedge = 0;
+    if (npe == 4)       { edges = kTetE;   nedge = 6; }
+    else if (npe == 5)  { edges = kPyraE;  nedge = 8; }
+    else if (npe == 6)  { edges = kPentaE; nedge = 9; }
+    else if (npe == 8)  { edges = kHexE;   nedge = 12; }
+
+    // 显示开关复用拾取类别里的「单元的边 / 单元的点」：默认画棱，
+    // 只勾“单元的点”时只画角点。
+    const bool want_pts = (opt_.pick_mask & kPickCellPoint) != 0;
+    const bool want_edges = !want_pts || (opt_.pick_mask & kPickCellEdge) != 0;
+
+    if (edges && want_edges) {
+        idx.reserve((size_t)nedge * 2);
+        for (int e = 0; e < nedge; ++e) {
+            idx.push_back(vids[edges[e][0]]);
+            idx.push_back(vids[edges[e][1]]);
+        }
+    }
+
+    if (want_pts) {
+        std::vector<u32> pidx(npe);
+        for (u32 d = 0; d < npe; ++d) pidx[d] = vids[d];
+        if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                         pidx.data(), (u64)pidx.size() * 4,
+                                         GL_UNSIGNED_INT, link_point_geom_) == kOk) {
+            link_point_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
+            link_point_geom_.extent = Vec3f((f32)ext[0], (f32)ext[1], (f32)ext[2]);
+        }
+    }
+
+    if (!idx.empty()) {
+        if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                         idx.data(), (u64)idx.size() * 4,
+                                         GL_UNSIGNED_INT, link_geom_) == kOk) {
+            link_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
+            link_geom_.extent = Vec3f((f32)ext[0], (f32)ext[1], (f32)ext[2]);
+        }
+    }
+    std::fprintf(stderr, "[link] 单元 %u 节点=%u 棱=%zu 点=%s\n",
+                 (unsigned)link_cell_, (unsigned)npe, idx.size() / 2,
+                 link_point_geom_.vao ? "on" : "off");
 }
 
 void ViewerWidget::set_link_cell(u32 cell) {
@@ -1936,29 +1942,76 @@ void ViewerWidget::set_link_cell(u32 cell) {
     update();
 }
 
-// 找某个表面单元的 8 个全局节点号。
-// 表面单元只存在于有边界面的块，所以沿着面记录找一遍 quad_cell 就行；
-// 1 亿包也就 384 个面 × 1024 个四边形，单次几十万次比较。
-bool ViewerWidget::cell_corners(u32 cell, u32 out8[8]) const {
-    if (!pack_.valid()) return false;
-    for (u32 i = 0; i < pack_.block_count(); ++i) {
-        const TopoAux* th = 0;
-        const u16* fe = 0; const u16* en = 0; const u16* ef = 0;
-        if (!face_topology(i, &th, &fe, &en, &ef)) continue;
-        (void)fe; (void)en; (void)ef;
-        if (th->off_cell_nodes == 0) continue;
-        u64 bytes = 0;
-        const void* aux = pack_.block_aux(i, &bytes);
-        if (!aux) continue;
-        const u32* qc = (const u32*)((const u8*)aux + th->off_quad_cell);
-        const u32* cn = (const u32*)((const u8*)aux + th->off_cell_nodes);
-        for (u32 q = 0; q < th->nquad; ++q) {
-            if ((qc[q] & 0x0FFFFFFFu) != cell) continue;
-            for (int d = 0; d < 8; ++d) out8[d] = cn[(size_t)q * 8 + (size_t)d];
-            return true;
+// ---------------------------------------------------------------------------
+// 找一个单元的节点坐标。显式拓扑按 cell_global 表查，结构化索引空间按
+// (i,j,k) 反推。两者都从块内量化坐标还原，覆盖弯曲网格与非结构网格。
+// ---------------------------------------------------------------------------
+u32 ViewerWidget::cell_node_positions(u32 cell, std::vector<double>& xyz) const {
+    xyz.clear();
+    if (!pack_.valid()) return 0;
+    const u32 nb = pack_.header().max_block_id;
+    for (u32 b = 0; b < nb; ++b) {
+        const CellTopoAux* th = 0;
+        const BlockRecord* rec = 0;
+        const u16* pos = 0;
+        const u32* coff = 0;
+        const u32* cnode = 0;
+        const u32* cglob = 0;
+        const u32* nglob = 0;
+        if (!cell_topology(b, &th, &rec, &pos, &coff, &cnode, &cglob, &nglob)) continue;
+        (void)nglob;
+
+        const f64 ox = rec->origin[0], oy = rec->origin[1], oz = rec->origin[2];
+        const f64 sx = rec->scale[0], sy = rec->scale[1], sz = rec->scale[2];
+
+        if (th->format == 1) {
+            const u32 gx = th->gcell[0], gy = th->gcell[1];
+            if (gx == 0 || gy == 0) continue;
+            const u32 ci = cell % gx;
+            const u32 cj = (cell / gx) % gy;
+            const u32 ck = cell / (gx * gy);
+            const u32 dx = th->sdim[0], dy = th->sdim[1], dz = th->sdim[2];
+            if (ci < th->sbase[0] || ci >= th->sbase[0] + dx) continue;
+            if (cj < th->sbase[1] || cj >= th->sbase[1] + dy) continue;
+            if (ck < th->sbase[2] || ck >= th->sbase[2] + dz) continue;
+            const u32 nx = th->snode[0], ny = th->snode[1];
+            const u32 ii = ci - th->sbase[0];
+            const u32 jj = cj - th->sbase[1];
+            const u32 kk = ck - th->sbase[2];
+            const u32 l0 = (kk * ny + jj) * nx + ii;
+            const u32 li[8] = {
+                l0, l0 + 1, l0 + 1 + nx, l0 + nx,
+                l0 + nx * ny, l0 + 1 + nx * ny,
+                l0 + 1 + nx + nx * ny, l0 + nx + nx * ny
+            };
+            for (int q = 0; q < 8; ++q) {
+                const u32 ln = li[q];
+                if (ln >= th->nnode) { xyz.clear(); return 0; }
+                xyz.push_back(ox + (f64)pos[(size_t)ln * 3 + 0] * sx);
+                xyz.push_back(oy + (f64)pos[(size_t)ln * 3 + 1] * sy);
+                xyz.push_back(oz + (f64)pos[(size_t)ln * 3 + 2] * sz);
+            }
+            return 8;
+        }
+
+        if (!cglob || !coff || !cnode) continue;
+        for (u32 c = 0; c < th->ncell; ++c) {
+            if (cglob[c] != cell) continue;
+            const u32 b0 = coff[c];
+            const u32 e0 = coff[c + 1];
+            u32 n = 0;
+            for (u32 k = b0; k < e0; ++k) {
+                const u32 ln = cnode[k];
+                if (ln >= th->nnode) continue;
+                xyz.push_back(ox + (f64)pos[(size_t)ln * 3 + 0] * sx);
+                xyz.push_back(oy + (f64)pos[(size_t)ln * 3 + 1] * sy);
+                xyz.push_back(oz + (f64)pos[(size_t)ln * 3 + 2] * sz);
+                ++n;
+            }
+            return n;
         }
     }
-    return false;
+    return 0;
 }
 
 void ViewerWidget::clear_cell_selection() {
@@ -2948,6 +3001,17 @@ void ViewerWidget::paintGL() {
         dev_.draw_styled(link_geom_, kPrimLines, st);
     }
 
+    // 选中单元的角点（「单元的点」勾选时才有几何）
+    if (link_point_geom_.vao) {
+        DrawStyle st;
+        st.shade = kShadeFlat;
+        st.point_shape = kPointRing;
+        st.point_size = 8.0f;
+        st.color[0] = 1.00f; st.color[1] = 0.80f; st.color[2] = 0.30f; st.color[3] = 1.0f;
+        st.depth_test = false;
+        dev_.draw_styled(link_point_geom_, kPrimPoints, st);
+    }
+
     // 坐标系（需求 §一 12）：三轴落在 pivot 上，长度按相机距离缩放，
     // 因此屏幕尺寸恒定（与需求 §一 19 的"缩放后尺寸不变"同一条思路）。
     if (opt_.show_axes) {
@@ -3462,13 +3526,16 @@ void ViewerWidget::submit_for_pick(u32 b, const GeomSet& g, int face_lod, int ed
         if (e >= entity_visible_.size()) return true;
         return entity_visible_[(size_t)e] != 0;
     };
-    const bool want_faces = (mask & (kPickFace | kPickCell)) && opt_.show_faces
+    // 「单元的边 / 单元的点」不再借用整块网格的边点通道：它们表示“点中一个单元，
+    // 再看它的棱与角点”，所以这两种掩码也走面拾取，拿到单元号。
+    const bool want_faces = (mask & (kPickFace | kPickCell | kPickCellEdge | kPickCellPoint))
+                            && opt_.show_faces
                             // 线框模式下，非结构网格是靠三角形的边显示的，
                             // 面本身也必须参与拾取，否则三角面片选不到
                             && (opt_.face_mode != kFaceWire || edge_geom_missing_);
-    const bool want_edges = (mask & (kPickEdge | kPickCellEdge))
+    const bool want_edges = (mask & kPickEdge)
                             && (opt_.show_edges || opt_.face_mode == kFaceWire) && vis(g.ent_edge);
-    const bool want_points = (mask & (kPickPoint | kPickCellPoint)) && opt_.show_points
+    const bool want_points = (mask & kPickPoint) && opt_.show_points
                              && vis(g.ent_point);
 
     if (pass == 0) {
@@ -3545,7 +3612,8 @@ bool ViewerWidget::begin_id_pass(int px, int py) {
     }
 
     // 切片面（开着的时候）也参与拾取：它代表的是内部单元的截面
-    if (slice_on_ && slice_geom_.vao && (opt_.pick_mask & kPickCell)) {
+    if (slice_on_ && slice_geom_.vao &&
+        (opt_.pick_mask & (kPickCell | kPickCellEdge | kPickCellPoint))) {
         picker_.submit(slice_geom_, kPrimTriangles, kPickGeomFace, kPickSliceBlock,
                        dev_.index_offset_of(slice_geom_));
     }
@@ -3592,7 +3660,7 @@ void ViewerWidget::pick_scan(int px, int py, int r) {
     }
     const int dpr = devicePixelRatio();
     const int cx = px * dpr, cy = py * dpr, rr = r * dpr;
-    std::vector<u32> ids;
+    std::vector<u64> ids;
     const bool ok = picker_.read_region(cx - rr, cy - rr, rr * 2 + 1, rr * 2 + 1, ids);
     doneCurrent();
     if (!ok) {
@@ -3600,7 +3668,7 @@ void ViewerWidget::pick_scan(int px, int py, int r) {
         return;
     }
     int cnt[4] = { 0, 0, 0, 0 };
-    for (size_t i = 0; i < ids.size(); ++i) cnt[(ids[i] >> 30) & 3u]++;
+    for (size_t i = 0; i < ids.size(); ++i) cnt[((u32)ids[i] >> 30) & 3u]++;
     std::fprintf(stderr, "[scan] 中心(%d,%d) r=%d 非空像素=%d 面=%d 线=%d 点=%d\n",
                  px, py, r, (int)ids.size(), cnt[1], cnt[2], cnt[3]);
 }
@@ -3610,6 +3678,7 @@ bool ViewerWidget::pick_gpu(int px, int py, PickResult* out) {
     // 没这个短路，1 亿图元下每次点击都会白白重渲一遍。
     if ((opt_.pick_mask & ~kPickBlock) == 0) return false;
     if (!begin_id_pass(px, py)) return false;
+
 
     mvw::PickHitId hit;
     const int dpr = devicePixelRatio();
@@ -3819,22 +3888,22 @@ int ViewerWidget::box_select(int x0, int y0, int x1, int y1) {
     std::vector<u32> ents;
     std::vector<u32> slice_cells;
     if (begin_id_pass()) {
-        std::vector<u32> ids;
+        std::vector<u64> ids;
         const int dpr = devicePixelRatio();
         picker_.read_region(x0 * dpr, y0 * dpr,
                             (x1 - x0) * dpr, (y1 - y0) * dpr, ids);
         doneCurrent();
         for (size_t i = 0; i < ids.size(); ++i) {
-            const u32 id = ids[i];
-            const u32 kind = (id >> 30) & 0x3u;
-            const u32 code = (id >> 18) & 0xFFFu;
+            const u32 low = (u32)ids[i];
+            const u32 kind = (low >> 30) & 0x3u;
+            const u32 code = (u32)(ids[i] >> 32);
             u32 blk = code;
             u32 bcg = 0xFFFFFFFFu;
             if (pick_bc_encode_) { blk = code / kPickGroupsPerBlock; bcg = code % kPickGroupsPerBlock; }
             // 切片面：三角形号查截面表，收集单元号。
-            // 注意先判保留块号，再做 BC 解码（0xFFF 会被解码成普通块号）。
+            // 注意先判保留块号，再做 BC 解码。
             if (code == kPickSliceBlock) {
-                const u32 cell = slice_cell_of_tri(id & 0x3FFFFu);
+                const u32 cell = slice_cell_of_tri(low & 0x3FFFFFFFu);
                 if (cell != 0xFFFFFFFFu) slice_cells.push_back(cell);
                 continue;
             }
