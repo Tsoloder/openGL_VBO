@@ -189,7 +189,8 @@ Status Picker::begin(int w, int h, const Mat4& vp) {
     return kOk;
 }
 
-void Picker::submit(const GeometryHandle& h, Primitive prim, int kind, u32 block) {
+void Picker::submit(const GeometryHandle& h, Primitive prim, int kind, u32 block,
+                    u64 index_offset) {
     if (!ready_ || !in_pass_ || h.vao == 0) return;
 
     api_.Uniform3f(u_origin_, h.origin.x, h.origin.y, h.origin.z);
@@ -218,7 +219,9 @@ void Picker::submit(const GeometryHandle& h, Primitive prim, int kind, u32 block
 
     api_.BindVertexArray(h.vao);
     if (h.ibo) {
-        api_.DrawElements(mode, (gl::GLsizei)h.index_count, h.index_type, (const void*)0);
+        // 索引进池后数据起点不再是 0，偏移由调用方从池里现查
+        api_.DrawElements(mode, (gl::GLsizei)h.index_count, h.index_type,
+                          (const void*)(std::size_t)index_offset);
     } else {
         api_.DrawArrays(mode, 0, (gl::GLsizei)h.index_count);
     }
@@ -261,6 +264,71 @@ bool Picker::end(int px, int py, PickHitId& out) {
     out.prim = id & 0x3FFFFu;
     out.depth = depth;
     return out.kind != 0;
+}
+
+// 带容差的拾取读回。
+//
+// 为什么要容差：网格线在 ID 缓冲里只有 1 像素宽。实测中心附近 17×17 区域里
+// 只有 62 个像素是线，也就是说平均每五个像素才碰得到一条线。用户想点线，
+// 精确到像素几乎不可能。没有容差时表现为“明明看到线却点不中”。
+//
+// 容差只在落空时生效：中心像素有东西就用中心的，否则再向外一圈圈找。
+bool Picker::end_near(int px, int py, int r, PickHitId& out) {
+    out = PickHitId();
+    if (!ready_ || !in_pass_) return false;
+    if (r < 0) r = 0;
+
+    int x0 = px - r, y0 = py - r;
+    int w = r * 2 + 1, h = r * 2 + 1;
+    if (x0 < 0) { w += x0; x0 = 0; }
+    if (y0 < 0) { h += y0; y0 = 0; }
+    if (x0 + w > width_)  w = width_ - x0;
+    if (y0 + h > height_) h = height_ - y0;
+    if (w <= 0 || h <= 0) { restore_state(); return false; }
+
+    std::vector<unsigned char> rgba;
+    std::vector<float> depth;
+    try {
+        rgba.assign((size_t)w * (size_t)h * 4, 0);
+        depth.assign((size_t)w * (size_t)h, 1.0f);
+    } catch (...) {
+        restore_state();
+        return false;
+    }
+
+    api_.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    const int gy = height_ - y0 - h;      // GL 原点在左下
+    api_.ReadPixels(x0, gy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, &rgba[0]);
+    api_.ReadPixels(x0, gy, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, &depth[0]);
+    restore_state();
+
+    const int cx = px - x0, cy = py - y0;
+    // 按切比雪夫距离一圈圈向外扫，第一圈命中就是最近的
+    for (int d = 0; d <= r; ++d) {
+        for (int dy = -d; dy <= d; ++dy) {
+            for (int dx = -d; dx <= d; ++dx) {
+                const int cheb = (dx < 0 ? -dx : dx);
+                const int cheb2 = (dy < 0 ? -dy : dy);
+                if ((cheb > cheb2 ? cheb : cheb2) != d) continue;   // 只扫这一圈
+                const int gx = cx + dx, wy = cy + dy;
+                if (gx < 0 || wy < 0 || gx >= w || wy >= h) continue;
+
+                const size_t row = (size_t)(h - 1 - wy);
+                const size_t k = row * (size_t)w + (size_t)gx;
+                const u32 id = (u32)rgba[k * 4 + 0] | ((u32)rgba[k * 4 + 1] << 8)
+                             | ((u32)rgba[k * 4 + 2] << 16) | ((u32)rgba[k * 4 + 3] << 24);
+                if (id == 0) continue;
+
+                out.hit = true;
+                out.kind = (int)((id >> 30) & 0x3u);
+                out.block = (id >> 18) & 0xFFFu;
+                out.prim = id & 0x3FFFFu;
+                out.depth = depth[k];
+                return out.kind != 0;
+            }
+        }
+    }
+    return false;
 }
 
 bool Picker::read_region(int x, int y, int w, int h, std::vector<u32>& ids) {

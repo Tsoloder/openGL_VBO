@@ -13,6 +13,7 @@
 
 #include "meshview/types.h"
 #include "meshview/gl_api.h"
+#include "meshview/geom_pool.h"
 
 namespace mvw {
 
@@ -79,6 +80,8 @@ struct DrawStyle {
     DrawStyle();
 };
 
+// 一个可绘制项。几何字节归池所有，变换（origin/extent）与索引范围属于这一项本身。
+// 结构里没有"拥有"的 buffer：vbo/ibo 只是记录来源，删的时候由池释放。
 struct GeometryHandle {
     gl::GLuint vao;
     gl::GLuint vbo;
@@ -87,6 +90,8 @@ struct GeometryHandle {
     gl::GLenum index_type;   // GL_UNSIGNED_SHORT / GL_UNSIGNED_INT
     Vec3f      origin;
     Vec3f      extent;
+    GeomSeg    seg;          // 池里的段身份
+    u64        index_offset; // DrawElements 的字节偏移（索引进池后不再是 0）
     GeometryHandle();
 };
 
@@ -105,18 +110,36 @@ public:
     const char* gl_version() const { return version_; }
     const char* gl_renderer() const { return renderer_; }
 
+    // 长期驻留的几何走静态池：GL_STATIC_DRAW，删除后空间进空洞链表供复用
     Status create_geometry(const void* verts, u64 vertex_bytes,
                            const void* indices, u64 index_bytes,
                            gl::GLenum index_type, GeometryHandle& out);
 
-    // 复用另一个句柄的顶点缓冲（只建 VAO + IBO）。
+    // 复用另一个句柄的顶点缓冲（只建 VAO + 索引）。
     // 包里边的 5 级 stride、点记录都共享面 L0 的顶点，显存里也应该共享一份。
-    // 注意：这样建出来的句柄不拥有 vbo，destroy_geometry 不会删它。
     Status create_geometry_shared(const GeometryHandle& src,
                                   const void* indices, u64 index_bytes,
                                   gl::GLenum index_type, GeometryHandle& out);
 
+    // 临时几何走草稿池：GL_STREAM_DRAW，整体 reset 复用，不回收单个对象。
+    // 切片 / 联动边 / 法线 / 极点这类每帧可能重建的东西放这里。
+    Status create_geometry_scratch(const void* verts, u64 vertex_bytes,
+                                   const void* indices, u64 index_bytes,
+                                   gl::GLenum index_type, GeometryHandle& out);
+    // 草稿池写指针归零。调用前要把所有草稿句柄的 VAO 删掉。
+    Status reset_scratch();
+    // 静态池段级紧凑（碎片回收）。低频操作。
+    Status compact_static();
+    // 段当前的真实索引偏移。compact 会改它，故不要拿 handle 里的旧值。
+    u64    index_offset_of(const GeometryHandle& h) const;
+
+    // 归还一段几何。按句柄里的 seg 判断归哪个池。
     void   destroy_geometry(GeometryHandle& h);
+
+    GeomPool& pool_static()  { return pool_static_; }
+    GeomPool& pool_scratch() { return pool_scratch_; }
+    // 上下文还在时调用，否则池里的 buffer 泄漏在驱动里
+    void   shutdown_pools();
 
     void begin_frame(int width, int height, const f32 bg[4]);
     void set_view_proj(const Mat4& vp);
@@ -133,6 +156,17 @@ public:
 private:
     RenderDevice(const RenderDevice&);
     RenderDevice& operator=(const RenderDevice&);
+
+    // 两个池共用的建 VAO 流程：把池里的 slab buffer 按段偏移绑进 VAO
+    Status build_vao(GeomPool& pool, const GeomSeg& seg, const SegPlace& place,
+                     u64 index_count, gl::GLenum index_type, GeometryHandle& out);
+    // 两个池共用的分配 + 上传 + 建 VAO
+    Status create_in(GeomPool& pool, const void* verts, u64 vertex_bytes,
+                     const void* indices, u64 index_bytes,
+                     gl::GLenum index_type, GeometryHandle& out);
+
+    GeomPool pool_static_;
+    GeomPool pool_scratch_;
 
     gl::Api  api_;
     bool     ready_;

@@ -8,6 +8,7 @@
 #include <QLinearGradient>
 #include <QFont>
 #include <QStringList>
+#include <QFileInfo>
 
 #include <cmath>
 #include <cstring>
@@ -16,6 +17,8 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+
+#include "meshview/import_stl.h"
 
 using namespace mvw;
 
@@ -213,6 +216,8 @@ bool ViewerWidget::load_pack(const QString& path, QString* error) {
     // 包比 GL 上下文晚到时（命令行或菜单打开），这里自己把几何建起来
     if (gl_ok_) {
         makeCurrent();
+        // 重载另一个包时，旧几何必须显式归还，否则段永远挂在池里
+        release_all_geometry();
         build_scene();
         doneCurrent();
         update();
@@ -240,10 +245,16 @@ void ViewerWidget::initializeGL() {
     if (pack_.valid()) build_scene();
 }
 
-unsigned ViewerWidget::entity_count() const { return pack_.entity_count(); }
+unsigned ViewerWidget::entity_count() const {
+    return (unsigned)(pack_.entity_count() + cad_entities_.size());
+}
 
 const mvw::EntityRecord* ViewerWidget::entity(unsigned i) const {
-    return pack_.entity(i);
+    const unsigned np = (unsigned)pack_.entity_count();
+    if (i < np) return pack_.entity(i);
+    const size_t k = (size_t)i - np;
+    if (k < cad_entities_.size()) return &cad_entities_[k];
+    return 0;
 }
 
 void ViewerWidget::set_entity_visible(mvw::u32 id, bool on) {
@@ -312,41 +323,47 @@ void ViewerWidget::build_block_boxes() {
     for (size_t i = 0; i < block_box_geom_.size(); ++i) dev_.destroy_geometry(block_box_geom_[i]);
     block_box_geom_.clear();
     block_box_geom_.resize(block_box_.size());
+    for (size_t b = 0; b < block_box_.size(); ++b) build_one_block_box((u32)b);
+}
+
+// 单块的边界框几何。build_block_boxes 与 reload_block 共用这一份。
+void ViewerWidget::build_one_block_box(u32 b) {
+    if (b >= block_box_geom_.size()) return;
+    GeometryHandle& h = block_box_geom_[b];
+    dev_.destroy_geometry(h);
+
+    const BBox3d& bb = block_box_[b];
+    if (bb.empty()) return;
 
     static const int kEdges[12][2] = {
         {0,1},{1,3},{3,2},{2,0},
         {4,5},{5,7},{7,6},{6,4},
         {0,4},{1,5},{2,6},{3,7}
     };
-    for (size_t b = 0; b < block_box_.size(); ++b) {
-        const BBox3d& bb = block_box_[b];
-        if (bb.empty()) continue;
-        const Vec3d mn = bb.mn, mx = bb.mx;
-        double ext[3] = { mx.x - mn.x, mx.y - mn.y, mx.z - mn.z };
-        for (int k = 0; k < 3; ++k) if (ext[k] < 1e-9) ext[k] = 1e-9;
+    const Vec3d mn = bb.mn, mx = bb.mx;
+    double ext[3] = { mx.x - mn.x, mx.y - mn.y, mx.z - mn.z };
+    for (int k = 0; k < 3; ++k) if (ext[k] < 1e-9) ext[k] = 1e-9;
 
-        u16 verts[8][4];
-        for (int c = 0; c < 8; ++c) {
-            const double px = (c & 1) ? mx.x : mn.x;
-            const double py = (c & 2) ? mx.y : mn.y;
-            const double pz = (c & 4) ? mx.z : mn.z;
-            verts[c][0] = (u16)((px - mn.x) / ext[0] * 65535.0);
-            verts[c][1] = (u16)((py - mn.y) / ext[1] * 65535.0);
-            verts[c][2] = (u16)((pz - mn.z) / ext[2] * 65535.0);
-            verts[c][3] = 0;
-        }
-        u32 idx[24];
-        for (int e = 0; e < 12; ++e) {
-            idx[e * 2 + 0] = (u32)kEdges[e][0];
-            idx[e * 2 + 1] = (u32)kEdges[e][1];
-        }
-        GeometryHandle& h = block_box_geom_[b];
-        if (dev_.create_geometry(verts, sizeof(verts), idx, sizeof(idx),
-                                 GL_UNSIGNED_INT, h) != kOk)
-            continue;
-        h.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
-        h.extent = Vec3f((f32)ext[0], (f32)ext[1], (f32)ext[2]);
+    u16 verts[8][4];
+    for (int c = 0; c < 8; ++c) {
+        const double px = (c & 1) ? mx.x : mn.x;
+        const double py = (c & 2) ? mx.y : mn.y;
+        const double pz = (c & 4) ? mx.z : mn.z;
+        verts[c][0] = (u16)((px - mn.x) / ext[0] * 65535.0);
+        verts[c][1] = (u16)((py - mn.y) / ext[1] * 65535.0);
+        verts[c][2] = (u16)((pz - mn.z) / ext[2] * 65535.0);
+        verts[c][3] = 0;
     }
+    u32 idx[24];
+    for (int e = 0; e < 12; ++e) {
+        idx[e * 2 + 0] = (u32)kEdges[e][0];
+        idx[e * 2 + 1] = (u32)kEdges[e][1];
+    }
+    if (dev_.create_geometry(verts, sizeof(verts), idx, sizeof(idx),
+                             GL_UNSIGNED_INT, h) != kOk)
+        return;
+    h.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
+    h.extent = Vec3f((f32)ext[0], (f32)ext[1], (f32)ext[2]);
 }
 
 ViewerWidget::FaceGroup* ViewerWidget::face_group(GeomSet& g, u32 ent) {
@@ -549,6 +566,502 @@ bool ViewerWidget::build_scene() {
 }
 
 // ---------------------------------------------------------------------------
+// 增删几何：池化后删一个块只是把它的段归还，不再有 buffer 生命周期开销。
+// 包是只读 mmap，所以删了随时能从同一份数据里重建。
+// ---------------------------------------------------------------------------
+bool ViewerWidget::drop_block(u32 b) {
+    if (!gl_ok_ || b >= geoms_.size()) return false;
+    makeCurrent();
+
+    GeomSet& g = geoms_[b];
+    for (size_t i = 0; i < g.faces.size(); ++i)
+        for (int l = 0; l < 3; ++l) dev_.destroy_geometry(g.faces[i].h[l]);
+    g.faces.clear();
+    for (int l = 0; l < 5; ++l) dev_.destroy_geometry(g.edge[l]);
+    dev_.destroy_geometry(g.point);
+    if (b < block_box_geom_.size()) dev_.destroy_geometry(block_box_geom_[b]);
+
+    g.ent_face = g.ent_edge = g.ent_point = 0xFFFFFFFFu;
+    quads_[b] = 0;
+
+    // 批量删完才扫一次，而不是每删一段扫一次
+    const mvw::u32 reclaimed = dev_.pool_static().sweep();
+    if (reclaimed) std::fprintf(stderr, "[pool] slab 回收 %u 块\n", reclaimed);
+
+    doneCurrent();
+    update();
+    return true;
+}
+
+bool ViewerWidget::reload_block(u32 b) {
+    if (!gl_ok_ || !pack_.valid() || b >= geoms_.size()) return false;
+    makeCurrent();
+
+    const u32 nrec = pack_.block_count();
+    if (nrec == 0) { doneCurrent(); return false; }
+
+    // 边的顶点借的是面 L0 的段，所以先建面再建边。
+    // rec_handle 只在本块内解析，跨块的引用不认。
+    std::vector<GeometryHandle*> rec_handle((size_t)nrec, (GeometryHandle*)0);
+    GeomSet& g = geoms_[b];
+    for (size_t i = 0; i < g.faces.size(); ++i)
+        for (int l = 0; l < 3; ++l) dev_.destroy_geometry(g.faces[i].h[l]);
+    g.faces.clear();
+    for (int l = 0; l < 5; ++l) dev_.destroy_geometry(g.edge[l]);
+    dev_.destroy_geometry(g.point);
+    g.ent_face = g.ent_edge = g.ent_point = 0xFFFFFFFFu;
+    quads_[b] = 0;
+
+    // 两趟：面一趟，边与点一趟
+    for (int pass = 0; pass < 2; ++pass) {
+        for (u32 i = 0; i < nrec; ++i) {
+            const BlockRecord* r = pack_.block(i);
+            if (!r || r->id != b) continue;
+            const bool is_face = (r->kind == kGeomFace || r->kind == kGeomFaceInner);
+            if (pass == 0 && !is_face) continue;
+            if (pass == 1 && is_face) continue;
+            const void* vb = pack_.block_vertex(i);
+            if (!vb || r->vertex_bytes == 0) continue;
+            const void* ib = pack_.block_index(i);
+            const gl::GLenum it = (r->index_type == kIndexU16)
+                                  ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+
+            GeometryHandle* dst = 0;
+            if (is_face && r->lod < 3) {
+                dst = &face_group(g, r->entity_id)->h[r->lod];
+            } else if (r->kind == kGeomEdge && r->lod < 5) {
+                dst = &g.edge[r->lod];
+            } else if (r->kind == kGeomPoint) {
+                dst = &g.point;
+            }
+            if (!dst) continue;
+
+            if (r->ref_record != 0) {
+                const u32 srcIdx = r->ref_record - 1;
+                if (srcIdx >= nrec || !rec_handle[srcIdx]) continue;
+                if (dev_.create_geometry_shared(*rec_handle[srcIdx], ib, r->index_bytes,
+                                                it, *dst) != kOk)
+                    continue;
+                if (!ib) dst->index_count = (gl::GLuint)(r->vertex_bytes / 8);
+            } else {
+                if (dev_.create_geometry(vb, r->vertex_bytes, ib, r->index_bytes,
+                                         it, *dst) != kOk)
+                    continue;
+            }
+            dst->origin = Vec3f((f32)r->origin[0], (f32)r->origin[1], (f32)r->origin[2]);
+            dst->extent = Vec3f((f32)r->scale[0] * 65535.0f,
+                                (f32)r->scale[1] * 65535.0f,
+                                (f32)r->scale[2] * 65535.0f);
+            rec_handle[i] = dst;
+
+            if (is_face) {
+                if (g.ent_face == 0xFFFFFFFFu) g.ent_face = r->entity_id;
+            } else if (r->kind == kGeomEdge) {
+                g.ent_edge = r->entity_id;
+                if (r->lod == 0) quads_[b] = (int)(dst->index_count / 2);
+            } else if (r->kind == kGeomPoint) {
+                g.ent_point = r->entity_id;
+            }
+        }
+    }
+
+    // 块边界框：只补这一块，不惊动其他块
+    build_one_block_box(b);
+
+    doneCurrent();
+    update();
+    return true;
+}
+
+void ViewerWidget::release_all_geometry() {
+    if (!gl_ok_) return;
+    for (size_t b = 0; b < geoms_.size(); ++b) {
+        GeomSet& g = geoms_[b];
+        for (size_t i = 0; i < g.faces.size(); ++i)
+            for (int l = 0; l < 3; ++l) dev_.destroy_geometry(g.faces[i].h[l]);
+        for (int l = 0; l < 5; ++l) dev_.destroy_geometry(g.edge[l]);
+        dev_.destroy_geometry(g.point);
+    }
+    geoms_.clear();
+
+    for (size_t i = 0; i < block_box_geom_.size(); ++i) dev_.destroy_geometry(block_box_geom_[i]);
+    block_box_geom_.clear();
+    for (int a = 0; a < 3; ++a) dev_.destroy_geometry(axis_geom_[a]);
+
+    // 临时几何也一起清：VAO 先删，再让池把段表整体作废
+    dev_.destroy_geometry(slice_geom_);
+    dev_.destroy_geometry(slice_sel_geom_);
+    dev_.destroy_geometry(link_geom_);
+    dev_.destroy_geometry(normal_geom_);
+    dev_.destroy_geometry(pole_geom_);
+    dev_.pool_scratch().reset();
+}
+
+bool ViewerWidget::compact_pool() {
+    if (!gl_ok_) return false;
+    makeCurrent();
+    const mvw::u64 before = dev_.pool_static().bytes_wasted();
+    const mvw::Status st = dev_.compact_static();
+    const mvw::u64 after = dev_.pool_static().bytes_wasted();
+    doneCurrent();
+    std::fprintf(stderr, "[compact] %s  wasted %.2fMB -> %.2fMB\n",
+                 mvw::status_name(st),
+                 (double)before / (1024.0 * 1024.0),
+                 (double)after / (1024.0 * 1024.0));
+    update();
+    return st == mvw::kOk;
+}
+
+bool ViewerWidget::clear_cad() {
+    if (cad_geom_.empty() && cad_entities_.empty()) return true;
+    if (gl_ok_) {
+        makeCurrent();
+        for (size_t i = 0; i < cad_geom_.size(); ++i) {
+            dev_.destroy_geometry(cad_geom_[i].face);
+            dev_.destroy_geometry(cad_geom_[i].line);
+            dev_.destroy_geometry(cad_geom_[i].point);
+        }
+        doneCurrent();
+    }
+    cad_geom_.clear();
+    cad_entities_.clear();
+    cad_links_.clear();
+    cad_highlight_blocks_.clear();
+    // 可见性表缩回包内实体数，前面的项保留原值
+    if (entity_visible_.size() > pack_.entity_count())
+        entity_visible_.resize(pack_.entity_count());
+    selected_.clear();
+    update();
+    return true;
+}
+
+// 数模面入场景。一个 STL 文件挂成一个“数模面”实体，
+// 三角面、边界线、顶点三套几何共用同一份顶点。
+bool ViewerWidget::load_cad_stl(const QString& path, QString* error) {
+    if (!gl_ok_) { if (error) *error = QString::fromUtf8("GL 未就绪"); return false; }
+
+    mvw::StlMesh stl;
+    const mvw::Status st = mvw::load_stl(path.toUtf8().constData(), stl);
+    if (st != mvw::kOk) {
+        if (error)
+            *error = QString::fromUtf8("读 STL 失败: %1")
+                         .arg(QString::fromLatin1(mvw::status_name(st)));
+        return false;
+    }
+    if (stl.tris.empty() || stl.verts.empty()) {
+        if (error) *error = QString::fromUtf8("STL 里没有三角形");
+        return false;
+    }
+
+    // 焊点容差按包围盒对角线取，避免模型尺度差异把点焊没了或没焊上
+    const mvw::Vec3d diagVec = stl.box.extent();
+    const double diag = std::sqrt(diagVec.x * diagVec.x + diagVec.y * diagVec.y
+                                  + diagVec.z * diagVec.z);
+    mvw::stl_weld(stl, diag * 1e-6);
+
+    makeCurrent();
+    clear_cad();
+
+    const u32 base = (u32)pack_.entity_count();
+    const size_t nv = stl.verts.size() / 3;
+
+    // 实体记录：挂到根下，名字用 solid 名或文件名
+    mvw::EntityRecord rec;
+    std::memset(&rec, 0, sizeof(rec));
+    rec.id = base;
+    rec.type = mvw::kEntityCadSurface;
+    rec.parent = pack_.valid() ? pack_.header().root_entity : 0u;
+    {
+        QString nm = QString::fromUtf8(stl.solid_name);
+        if (nm.trimmed().isEmpty())
+            nm = QFileInfo(path).completeBaseName();
+        if (nm.trimmed().isEmpty()) nm = QString::fromUtf8("数模面");
+        const QByteArray nb = nm.toUtf8();
+        std::strncpy(rec.name, nb.constData(), sizeof(rec.name) - 1);
+    }
+    rec.bbox[0] = stl.box.mn.x; rec.bbox[1] = stl.box.mn.y; rec.bbox[2] = stl.box.mn.z;
+    rec.bbox[3] = stl.box.mx.x; rec.bbox[4] = stl.box.mx.y; rec.bbox[5] = stl.box.mx.z;
+    cad_entities_.push_back(rec);
+
+    // 量化到 u16：与网格几何同一套顶点格式（8 字节）
+    const mvw::Vec3d mn = stl.box.mn;
+    const mvw::Vec3d ex = stl.box.extent();
+    double ext[3] = { ex.x, ex.y, ex.z };
+    for (int k = 0; k < 3; ++k) if (ext[k] < 1e-9) ext[k] = 1e-9;
+
+    std::vector<u16> verts;
+    verts.reserve(nv * 4);
+    for (size_t i = 0; i < nv; ++i) {
+        const double px = stl.verts[i * 3 + 0];
+        const double py = stl.verts[i * 3 + 1];
+        const double pz = stl.verts[i * 3 + 2];
+        verts.push_back((u16)((px - mn.x) / ext[0] * 65535.0 + 0.5));
+        verts.push_back((u16)((py - mn.y) / ext[1] * 65535.0 + 0.5));
+        verts.push_back((u16)((pz - mn.z) / ext[2] * 65535.0 + 0.5));
+        verts.push_back(0);
+    }
+
+    CadGeom cg;
+    cg.ent = base;
+    cg.cpu_verts.assign(stl.verts.begin(), stl.verts.end());
+    cg.cpu_tris.assign(stl.tris.begin(), stl.tris.end());
+    const Vec3f org((f32)mn.x, (f32)mn.y, (f32)mn.z);
+    const Vec3f extf((f32)ext[0], (f32)ext[1], (f32)ext[2]);
+
+    // 面
+    if (dev_.create_geometry(&verts[0], (u64)verts.size() * 2,
+                             &stl.tris[0], (u64)stl.tris.size() * 4,
+                             GL_UNSIGNED_INT, cg.face) == kOk) {
+        cg.face.origin = org;
+        cg.face.extent = extf;
+    }
+
+    // 边界线：只出现一次的边就是开放边界（STL 没有拓扑，只能这样取）
+    {
+        std::map<std::pair<u32, u32>, u32> ec;
+        for (size_t i = 0; i + 2 < stl.tris.size(); i += 3) {
+            const u32 a = stl.tris[i], b = stl.tris[i + 1], c = stl.tris[i + 2];
+            const u32 e3[3][2] = { { a, b }, { b, c }, { c, a } };
+            for (int k = 0; k < 3; ++k) {
+                u32 lo = e3[k][0], hi = e3[k][1];
+                if (lo > hi) { u32 t2 = lo; lo = hi; hi = t2; }
+                ec[std::make_pair(lo, hi)] += 1u;
+            }
+        }
+        std::vector<u32> lidx;
+        for (std::map<std::pair<u32, u32>, u32>::const_iterator it = ec.begin();
+             it != ec.end(); ++it) {
+            if (it->second != 1u) continue;
+            lidx.push_back(it->first.first);
+            lidx.push_back(it->first.second);
+        }
+        if (!lidx.empty() &&
+            dev_.create_geometry(&verts[0], (u64)verts.size() * 2,
+                                 &lidx[0], (u64)lidx.size() * 4,
+                                 GL_UNSIGNED_INT, cg.line) == kOk) {
+            cg.line.origin = org;
+            cg.line.extent = extf;
+        }
+    }
+
+    // 点
+    if (dev_.create_geometry(&verts[0], (u64)verts.size() * 2, 0, 0,
+                             GL_UNSIGNED_INT, cg.point) == kOk) {
+        cg.point.origin = org;
+        cg.point.extent = extf;
+    }
+
+    cad_geom_.push_back(cg);
+    entity_visible_.resize(base + cad_entities_.size(), 1);
+
+    doneCurrent();
+    std::fprintf(stderr, "[cad] %s tris=%zu verts=%zu\n",
+                 path.toUtf8().constData(), stl.tris.size() / 3, nv);
+    compute_cad_links();
+    update();
+    return true;
+}
+
+// 数模面与网格的关联。
+//
+// 做法：对每个数模三角形取重心，找到包围盒离它最近的块，计数；
+// 最后按计数降序取排名靠前的块。直觉上就是“这个数模面主要贴在哪些块上”。
+//
+// 为什么不逐三角形做精确的面对匹配：数模与网格的拓扑不对应（一个是设计曲面、
+// 一个是离散单元），精确匹配需要投影搜索，成本高且结果反而不如“贴哪块”直观。
+// 块级关联已经足够支撑“选中数模面看它覆盖哪片网格”这个用法。
+void ViewerWidget::compute_cad_links() {
+    cad_links_.clear();
+    cad_highlight_blocks_.clear();
+    if (cad_geom_.empty() || block_box_.empty()) return;
+
+    const size_t nb = block_box_.size();
+    for (size_t ci = 0; ci < cad_geom_.size(); ++ci) {
+        const CadGeom& cg = cad_geom_[ci];
+        const std::vector<f32>& v = cg.cpu_verts;
+        const size_t nt = cg.cpu_tris.size() / 3;
+        if (nt == 0) continue;
+
+        std::vector<u32> cnt(nb, 0);
+        for (size_t k = 0; k < nt; ++k) {
+            const u32 i0 = cg.cpu_tris[k * 3 + 0];
+            const u32 i1 = cg.cpu_tris[k * 3 + 1];
+            const u32 i2 = cg.cpu_tris[k * 3 + 2];
+            if (i0 * 3 + 2 >= v.size() || i1 * 3 + 2 >= v.size() || i2 * 3 + 2 >= v.size())
+                continue;
+            const double p[3] = {
+                ((double)v[i0 * 3 + 0] + v[i1 * 3 + 0] + v[i2 * 3 + 0]) / 3.0,
+                ((double)v[i0 * 3 + 1] + v[i1 * 3 + 1] + v[i2 * 3 + 1]) / 3.0,
+                ((double)v[i0 * 3 + 2] + v[i1 * 3 + 2] + v[i2 * 3 + 2]) / 3.0
+            };
+            double best = 1e300;
+            u32 best_b = 0;
+            bool any = false;
+            for (size_t b = 0; b < nb; ++b) {
+                const BBox3d& box = block_box_[b];
+                if (box.empty()) continue;
+                const double lo[3] = { box.mn.x, box.mn.y, box.mn.z };
+                const double hi[3] = { box.mx.x, box.mx.y, box.mx.z };
+                double d2 = 0.0;
+                for (int a = 0; a < 3; ++a) {
+                    if (p[a] < lo[a])      d2 += (lo[a] - p[a]) * (lo[a] - p[a]);
+                    else if (p[a] > hi[a]) d2 += (p[a] - hi[a]) * (p[a] - hi[a]);
+                }
+                if (d2 < best) { best = d2; best_b = (u32)b; any = true; }
+            }
+            if (any) cnt[best_b] += 1u;
+        }
+
+        // 取计数靠前的若干个：阈值取最大计数的 5%，上限 16 块
+        u32 maxc = 0;
+        for (size_t b = 0; b < nb; ++b) if (cnt[b] > maxc) maxc = cnt[b];
+        if (maxc == 0) continue;
+        const u32 thresh = maxc / 20 > 0 ? maxc / 20 : 1u;
+
+        std::vector<std::pair<u32, u32> > ranked;   // (count, block)
+        for (size_t b = 0; b < nb; ++b) {
+            if (cnt[b] < thresh) continue;
+            ranked.push_back(std::make_pair(cnt[b], (u32)b));
+        }
+        std::sort(ranked.begin(), ranked.end(),
+                  [](const std::pair<u32, u32>& a, const std::pair<u32, u32>& b) {
+                      return a.first > b.first;
+                  });
+        if (ranked.size() > 16) ranked.resize(16);
+
+        CadLink lk;
+        lk.cad_ent = cg.ent;
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            const u32 b = ranked[i].second;
+            lk.blocks.push_back(b);
+            lk.counts.push_back(ranked[i].first);
+            // 块 → 面实体：优先用该块的 face 组，退到块自身的实体
+            u32 me = 0xFFFFFFFFu;
+            if (b < geoms_.size() && !geoms_[b].faces.empty())
+                me = geoms_[b].faces[0].ent;
+            else if (b < block_entity_.size())
+                me = block_entity_[b];
+            lk.mesh_ents.push_back(me);
+        }
+        cad_links_.push_back(lk);
+    }
+
+    print_cad_links();
+}
+
+void ViewerWidget::print_cad_links() const {
+    for (size_t i = 0; i < cad_links_.size(); ++i) {
+        const CadLink& lk = cad_links_[i];
+        std::fprintf(stderr, "[cad-link] ent=%u 关联块=%u",
+                     lk.cad_ent, (unsigned)lk.blocks.size());
+        for (size_t k = 0; k < lk.blocks.size() && k < 8; ++k)
+            std::fprintf(stderr, " %u(%u)", lk.blocks[k], lk.counts[k]);
+        std::fprintf(stderr, "\n");
+    }
+}
+
+void ViewerWidget::update_cad_highlight() {
+    cad_highlight_blocks_.clear();
+    if (cad_links_.empty()) return;
+    for (QSet<unsigned>::const_iterator it = selected_.begin(); it != selected_.end(); ++it) {
+        const u32 id = (u32)(*it);
+        for (size_t i = 0; i < cad_links_.size(); ++i) {
+            if (cad_links_[i].cad_ent != id) continue;
+            for (size_t k = 0; k < cad_links_[i].blocks.size(); ++k)
+                cad_highlight_blocks_.push_back(cad_links_[i].blocks[k]);
+        }
+    }
+    std::fprintf(stderr, "[cad-hl] 选中 %d 个实体，高亮 %u 块\n",
+                 (int)selected_.size(), (unsigned)cad_highlight_blocks_.size());
+    update();
+}
+
+bool ViewerWidget::pick_cad(const double eye[3], const double dir[3], PickResult* out) const {
+    if (cad_geom_.empty()) return false;
+
+    // Möller–Trumbore，双面。数模面数不多，直接扫一遍就够，
+    // 不值得为它建一套 BVH（网格那边已经有一套了，但那是给块级用的）。
+    double best = 1e30;
+    u32 best_ent = 0, best_tri = 0;
+    double best_p[3] = { 0.0, 0.0, 0.0 };
+
+    for (size_t ci = 0; ci < cad_geom_.size(); ++ci) {
+        const CadGeom& cg = cad_geom_[ci];
+        if (!entity_visible(cg.ent)) continue;
+        const std::vector<f32>& v = cg.cpu_verts;
+        for (size_t k = 0; k + 2 < cg.cpu_tris.size(); k += 3) {
+            const u32 i0 = cg.cpu_tris[k], i1 = cg.cpu_tris[k + 1], i2 = cg.cpu_tris[k + 2];
+            if (i0 * 3 + 2 >= v.size() || i1 * 3 + 2 >= v.size() || i2 * 3 + 2 >= v.size())
+                continue;
+            const double a[3] = { v[i0 * 3], v[i0 * 3 + 1], v[i0 * 3 + 2] };
+            const double b[3] = { v[i1 * 3], v[i1 * 3 + 1], v[i1 * 3 + 2] };
+            const double c[3] = { v[i2 * 3], v[i2 * 3 + 1], v[i2 * 3 + 2] };
+
+            const double e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            const double e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+            const double pv[3] = { dir[1] * e2[2] - dir[2] * e2[1],
+                                   dir[2] * e2[0] - dir[0] * e2[2],
+                                   dir[0] * e2[1] - dir[1] * e2[0] };
+            const double det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+            if (std::fabs(det) < 1e-14) continue;
+            const double inv = 1.0 / det;
+            const double tv[3] = { eye[0] - a[0], eye[1] - a[1], eye[2] - a[2] };
+            const double u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) * inv;
+            if (u < 0.0 || u > 1.0) continue;
+            const double qv[3] = { tv[1] * e1[2] - tv[2] * e1[1],
+                                   tv[2] * e1[0] - tv[0] * e1[2],
+                                   tv[0] * e1[1] - tv[1] * e1[0] };
+            const double w = (dir[0] * qv[0] + dir[1] * qv[1] + dir[2] * qv[2]) * inv;
+            if (w < 0.0 || u + w > 1.0) continue;
+            const double t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) * inv;
+            if (t <= 1e-9 || t >= best) continue;
+
+            best = t;
+            best_ent = cg.ent;
+            best_tri = (u32)(k / 3);
+            best_p[0] = eye[0] + dir[0] * t;
+            best_p[1] = eye[1] + dir[1] * t;
+            best_p[2] = eye[2] + dir[2] * t;
+        }
+    }
+
+    if (best >= 1e30) return false;
+    if (!out) return true;
+    out->hit = true;
+    out->kind = kPickFace;
+    out->entity_id = best_ent;
+    out->block_id = 0xFFFFFFFFu;
+    out->prim = best_tri;
+    out->cell_id = 0;
+    out->face_nv = 3;
+    out->t = best;
+    out->point[0] = best_p[0];
+    out->point[1] = best_p[1];
+    out->point[2] = best_p[2];
+    return true;
+}
+
+bool ViewerWidget::defrag() {
+    if (!gl_ok_ || !pack_.valid()) return false;
+
+    // build_scene 会按场景重新摆相机，这里先把用户视角存下来
+    const float yaw = yaw_, pitch = pitch_, dist = dist_;
+    const float tx = target_[0], ty = target_[1], tz = target_[2];
+
+    makeCurrent();
+    release_all_geometry();
+    dev_.pool_static().sweep();
+    build_axes();
+    build_scene();
+    doneCurrent();
+
+    yaw_ = yaw; pitch_ = pitch; dist_ = dist;
+    target_[0] = tx; target_[1] = ty; target_[2] = tz;
+    update();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // 渲染
 // ---------------------------------------------------------------------------
 Mat4 ViewerWidget::current_vp() {
@@ -693,6 +1206,22 @@ void ViewerWidget::set_show_poles(bool on) {
 
 // 需求 §四：内存要能按项拆，否则不知道往哪里压。
 // 这里只统计包内几何（顶点/索引/附加区/表/场），进程占用另外看。
+void ViewerWidget::print_pool_report() {
+    if (!gl_ok_) return;
+    mvw::GeomPool& sp = dev_.pool_static();
+    mvw::GeomPool& cp = dev_.pool_scratch();
+    std::fprintf(stderr,
+                 "[pool] static  slabs=%u live=%u used=%.2fMB wasted=%.2fMB\n",
+                 sp.slab_count(), sp.live_count(),
+                 (double)sp.bytes_used() / (1024.0 * 1024.0),
+                 (double)sp.bytes_wasted() / (1024.0 * 1024.0));
+    std::fprintf(stderr,
+                 "[pool] scratch slabs=%u live=%u used=%.2fMB wasted=%.2fMB\n",
+                 cp.slab_count(), cp.live_count(),
+                 (double)cp.bytes_used() / (1024.0 * 1024.0),
+                 (double)cp.bytes_wasted() / (1024.0 * 1024.0));
+}
+
 void ViewerWidget::print_memory_report() const {
     if (!pack_.valid()) return;
     mvw::u64 v_face = 0, v_inner = 0, v_edge = 0, v_point = 0;
@@ -870,9 +1399,9 @@ void ViewerWidget::rebuild_link_geometry() {
     }
 
     if (idx.empty()) return;
-    if (dev_.create_geometry(verts.data(), (u64)verts.size() * 2,
-                             idx.data(), (u64)idx.size() * 4,
-                             GL_UNSIGNED_INT, link_geom_) != kOk)
+    if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                    idx.data(), (u64)idx.size() * 4,
+                                    GL_UNSIGNED_INT, link_geom_) != kOk)
         return;
     link_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
     link_geom_.extent = Vec3f((f32)ext[0], (f32)ext[1], (f32)ext[2]);
@@ -1058,8 +1587,8 @@ void ViewerWidget::rebuild_normals() {
     }
     if (verts.empty()) return;
 
-    if (dev_.create_geometry(verts.data(), (u64)verts.size() * 2, 0, 0,
-                             GL_UNSIGNED_INT, normal_geom_) != kOk)
+    if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2, 0, 0,
+                                     GL_UNSIGNED_INT, normal_geom_) != kOk)
         return;
     normal_geom_.origin = Vec3f((f32)bx, (f32)by, (f32)bz);
     normal_geom_.extent = Vec3f((f32)exx, (f32)exy, (f32)exz);
@@ -1142,8 +1671,8 @@ void ViewerWidget::build_poles() {
     }
     if (vq.empty()) return;
 
-    if (dev_.create_geometry(vq.data(), (u64)vq.size() * 2, 0, 0,
-                             GL_UNSIGNED_INT, pole_geom_) != kOk)
+    if (dev_.create_geometry_scratch(vq.data(), (u64)vq.size() * 2, 0, 0,
+                                     GL_UNSIGNED_INT, pole_geom_) != kOk)
         return;
     pole_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
     pole_geom_.extent = Vec3f((f32)exs[0], (f32)exs[1], (f32)exs[2]);
@@ -1283,9 +1812,9 @@ void ViewerWidget::rebuild_slice() {
     }
     if (idx.empty()) return;
 
-    if (dev_.create_geometry(verts.data(), (u64)verts.size() * 2,
-                             idx.data(), (u64)idx.size() * 4,
-                             GL_UNSIGNED_INT, slice_geom_) != kOk)
+    if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                     idx.data(), (u64)idx.size() * 4,
+                                     GL_UNSIGNED_INT, slice_geom_) != kOk)
         return;
     slice_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
     slice_geom_.extent = Vec3f((f32)ex[0], (f32)ex[1], (f32)ex[2]);
@@ -1311,9 +1840,9 @@ void ViewerWidget::rebuild_slice() {
             }
         }
         if (!sidx.empty()) {
-            if (dev_.create_geometry(verts.data(), (u64)verts.size() * 2,
-                                     sidx.data(), (u64)sidx.size() * 4,
-                                     GL_UNSIGNED_INT, slice_sel_geom_) == kOk) {
+            if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                             sidx.data(), (u64)sidx.size() * 4,
+                                             GL_UNSIGNED_INT, slice_sel_geom_) == kOk) {
                 slice_sel_geom_.origin = slice_geom_.origin;
                 slice_sel_geom_.extent = slice_geom_.extent;
             }
@@ -1469,9 +1998,9 @@ void ViewerWidget::rebuild_slice_any() {
     }
 
     if (idx.empty()) return;
-    if (dev_.create_geometry(verts.data(), (u64)verts.size() * 2,
-                             idx.data(), (u64)idx.size() * 4,
-                             GL_UNSIGNED_INT, slice_geom_) != kOk)
+    if (dev_.create_geometry_scratch(verts.data(), (u64)verts.size() * 2,
+                                     idx.data(), (u64)idx.size() * 4,
+                                     GL_UNSIGNED_INT, slice_geom_) != kOk)
         return;
     slice_geom_.origin = Vec3f((f32)mn.x, (f32)mn.y, (f32)mn.z);
     slice_geom_.extent = Vec3f((f32)exs[0], (f32)exs[1], (f32)exs[2]);
@@ -1717,6 +2246,46 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
 
     if (std::getenv("MVW_EDGE_DEBUG")) {
         std::fprintf(stderr, "[cfd] edge_lod_k=%d\n", edge_lod_k);
+    }
+
+    // 数模层：固定橙色，与网格的青色系拉开距离。
+    // 画在网格之后、切片之前：数模通常在外面，不能让网格把它遮没。
+    for (size_t ci = 0; ci < cad_geom_.size(); ++ci) {
+        const CadGeom& cg = cad_geom_[ci];
+        if (!entity_visible(cg.ent)) continue;
+        if (opt_.show_faces && cg.face.vao) {
+            DrawStyle st;
+            st.color[0] = 0.98f; st.color[1] = 0.62f; st.color[2] = 0.25f; st.color[3] = 0.70f;
+            st.alpha = 0.70f;
+            st.shade = kShadeLit;
+            st.no_cull = true;      // STL 的绕序不保证统一
+            dev_.draw_styled(cg.face, kPrimTriangles, st);
+        }
+        if (cg.line.vao) {
+            DrawStyle st;
+            st.color[0] = 1.00f; st.color[1] = 0.80f; st.color[2] = 0.40f; st.color[3] = 1.0f;
+            st.alpha = 1.0f;
+            st.line_width = 2.0f;
+            dev_.draw_styled(cg.line, kPrimLines, st);
+        }
+    }
+
+    // 选中数模面时，把关联的网格块用亮框标出来。
+    // 这是数模面与网格块之间关联关系的可视化：不用去树里逐个找哪个块。
+    if (!cad_highlight_blocks_.empty()) {
+        DrawStyle hs;
+        hs.color[0] = 1.00f; hs.color[1] = 0.96f; hs.color[2] = 0.40f; hs.color[3] = 1.0f;
+        hs.alpha = 1.0f;
+        hs.line_width = 2.0f;
+        // 关掉深度测试：块框的边大多在网格体内部或与网格面共面，
+        // 一开深度就被面盖住，根本看不出关联了哪些块。穿透显示是有意的。
+        hs.depth_test = false;
+        hs.depth_write = false;
+        for (size_t i = 0; i < cad_highlight_blocks_.size(); ++i) {
+            const u32 hb = cad_highlight_blocks_[i];
+            if (hb < block_box_geom_.size() && block_box_geom_[hb].vao)
+                dev_.draw_styled(block_box_geom_[hb], kPrimLines, hs);
+        }
     }
 
     // 切片：画在所有块的面之后，自带场值配色
@@ -1972,7 +2541,8 @@ void ViewerWidget::submit_for_pick(u32 b, const GeomSet& g, int face_lod, int ed
             if (!fg.h[fl].vao) continue;
             // 块号字段里编上 BC 组号，反查时才能定位到具体 patch
             const u32 code = pick_bc_encode_ ? (b * kPickGroupsPerBlock + (u32)fi) : b;
-            picker_.submit(fg.h[fl], kPrimTriangles, kPickGeomFace, code);
+            picker_.submit(fg.h[fl], kPrimTriangles, kPickGeomFace, code,
+                           dev_.index_offset_of(fg.h[fl]));
         }
         return;
     }
@@ -1980,10 +2550,13 @@ void ViewerWidget::submit_for_pick(u32 b, const GeomSet& g, int face_lod, int ed
     if (want_edges) {
         int el = edge_lod;
         while (el > 0 && g.edge[el].vao == 0) --el;
-        if (g.edge[el].vao) picker_.submit(g.edge[el], kPrimLines, kPickGeomEdge, b);
+        if (g.edge[el].vao)
+            picker_.submit(g.edge[el], kPrimLines, kPickGeomEdge, b,
+                           dev_.index_offset_of(g.edge[el]));
     }
     if (want_points && g.point.vao)
-        picker_.submit(g.point, kPrimPoints, kPickGeomPoint, b);
+        picker_.submit(g.point, kPrimPoints, kPickGeomPoint, b,
+                       dev_.index_offset_of(g.point));
 }
 
 bool ViewerWidget::begin_id_pass(int px, int py) {
@@ -2033,7 +2606,8 @@ bool ViewerWidget::begin_id_pass(int px, int py) {
 
     // 切片面（开着的时候）也参与拾取：它代表的是内部单元的截面
     if (slice_on_ && slice_geom_.vao && (opt_.pick_mask & kPickCell)) {
-        picker_.submit(slice_geom_, kPrimTriangles, kPickGeomFace, kPickSliceBlock);
+        picker_.submit(slice_geom_, kPrimTriangles, kPickGeomFace, kPickSliceBlock,
+                       dev_.index_offset_of(slice_geom_));
     }
     return true;
 }
@@ -2067,6 +2641,30 @@ void ViewerWidget::camera_ray(int px, int py, double eye[3], double dir[3]) cons
     v3_norm(dir);
 }
 
+void ViewerWidget::pick_scan(int px, int py, int r) {
+    if ((opt_.pick_mask & ~kPickBlock) == 0) {
+        std::fprintf(stderr, "[scan] 拾取掩码只有块，不产生 ID 缓冲\n");
+        return;
+    }
+    if (!begin_id_pass(px, py)) {
+        std::fprintf(stderr, "[scan] ID 渲染启动失败\n");
+        return;
+    }
+    const int dpr = devicePixelRatio();
+    const int cx = px * dpr, cy = py * dpr, rr = r * dpr;
+    std::vector<u32> ids;
+    const bool ok = picker_.read_region(cx - rr, cy - rr, rr * 2 + 1, rr * 2 + 1, ids);
+    doneCurrent();
+    if (!ok) {
+        std::fprintf(stderr, "[scan] 读回失败\n");
+        return;
+    }
+    int cnt[4] = { 0, 0, 0, 0 };
+    for (size_t i = 0; i < ids.size(); ++i) cnt[(ids[i] >> 30) & 3u]++;
+    std::fprintf(stderr, "[scan] 中心(%d,%d) r=%d 非空像素=%d 面=%d 线=%d 点=%d\n",
+                 px, py, r, (int)ids.size(), cnt[1], cnt[2], cnt[3]);
+}
+
 bool ViewerWidget::pick_gpu(int px, int py, PickResult* out) {
     // 只勾网格块时不需要渲 ID 缓冲：块不参与 GPU 拾取（只有包围盒射线）。
     // 没这个短路，1 亿图元下每次点击都会白白重渲一遍。
@@ -2075,7 +2673,13 @@ bool ViewerWidget::pick_gpu(int px, int py, PickResult* out) {
 
     mvw::PickHitId hit;
     const int dpr = devicePixelRatio();
-    const bool got = picker_.end(px * dpr, py * dpr, hit);
+    // 容差按目标类型分档：面本身好点中，2 像素就够；
+    // 线与点在 ID 缓冲里都是 1 像素宽的点阵，需要更大的吸附半径。
+    // 只选线/点时才放大，与面混选时保持小半径，否则点面会被旁边的线抢走。
+    const int mask = opt_.pick_mask;
+    int tol = 2;
+    if ((mask & (kPickEdge | kPickPoint)) && (mask & kPickFace) == 0) tol = 6;
+    const bool got = picker_.end_near(px * dpr, py * dpr, tol * dpr, hit);
     doneCurrent();
 
     if (!got || !out) return got;
@@ -2167,10 +2771,24 @@ bool ViewerWidget::pick_gpu(int px, int py, PickResult* out) {
 // 所以“点击块内部”拿到的是面，“点在块框上”拿到的是块。
 bool ViewerWidget::pick_at(int px, int py, PickResult* out) {
     PickResult geomHit;
-    if (pick_gpu(px, py, &geomHit) && geomHit.hit) {
-        if (out) *out = geomHit;
+    const bool geomOk = pick_gpu(px, py, &geomHit) && geomHit.hit;
+
+    // 数模走 CPU 射线，与 ID 缓冲的结果比远近。
+    // 不能走 ID 缓冲：block 字段被网格块号和切片占满了，再塞 CAD 序号会撞车。
+    PickResult cadHit;
+    bool cadOk = false;
+    if (!cad_geom_.empty() && (opt_.pick_mask & kPickFace)) {
+        double eye[3] = { 0, 0, 0 }, dir[3] = { 0, 0, 1 };
+        camera_ray(px, py, eye, dir);
+        cadOk = pick_cad(eye, dir, &cadHit);
+    }
+
+    if (geomOk && cadOk) {
+        if (out) *out = (cadHit.t < geomHit.t) ? cadHit : geomHit;
         return true;
     }
+    if (geomOk) { if (out) *out = geomHit; return true; }
+    if (cadOk)  { if (out) *out = cadHit;  return true; }
 
     PickResult boxHit;
     if (pick_box(px, py, &boxHit) && boxHit.hit) {
@@ -2357,6 +2975,7 @@ void ViewerWidget::select_all() {
 
 void ViewerWidget::clear_selection() {
     selected_.clear();
+    cad_highlight_blocks_.clear();
     link_dirty_ = true; emit selection_changed(0);
     update();
 }
@@ -2365,6 +2984,8 @@ void ViewerWidget::select_entity(u32 id, bool on) {
     if (on) selected_.insert((unsigned)id);
     else    selected_.remove((unsigned)id);
     link_dirty_ = true;
+    // 选中的是数模面时，把它的关联块找出来标亮
+    update_cad_highlight();
     emit selection_changed(selected_.size());
     update();
 }

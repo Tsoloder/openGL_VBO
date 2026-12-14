@@ -106,6 +106,15 @@ typedef std::ptrdiff_t GLsizeiptr;
 #ifndef GL_DYNAMIC_DRAW
 #define GL_DYNAMIC_DRAW 0x88E8
 #endif
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_COPY_READ_BUFFER
+#define GL_COPY_READ_BUFFER 0x8F36
+#endif
+#ifndef GL_COPY_WRITE_BUFFER
+#define GL_COPY_WRITE_BUFFER 0x8F37
+#endif
 
 #ifndef GL_VERTEX_SHADER
 #define GL_VERTEX_SHADER 0x8B31
@@ -285,6 +294,8 @@ typedef void      (*PFN_GL_DELETEBUFFERS)(GLsizei, const GLuint*);
 typedef void      (*PFN_GL_BINDBUFFER)(GLenum, GLuint);
 typedef void      (*PFN_GL_BUFFERDATA)(GLenum, GLsizeiptr, const void*, GLenum);
 typedef void      (*PFN_GL_BUFFERSUBDATA)(GLenum, GLintptr, GLsizeiptr, const void*);
+// GL 3.1 core：同一 buffer 内重叠拷贝是未定义的，只用于跨 buffer 搬数据
+typedef void      (*PFN_GL_COPYBUFFERSUBDATA)(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr);
 
 typedef void      (*PFN_GL_GENVERTEXARRAYS)(GLsizei, GLuint*);
 typedef void      (*PFN_GL_DELETEVERTEXARRAYS)(GLsizei, const GLuint*);
@@ -366,6 +377,7 @@ struct Api {
     PFN_GL_BINDBUFFER            BindBuffer;
     PFN_GL_BUFFERDATA            BufferData;
     PFN_GL_BUFFERSUBDATA         BufferSubData;
+    PFN_GL_COPYBUFFERSUBDATA     CopyBufferSubData;
 
     PFN_GL_GENVERTEXARRAYS       GenVertexArrays;
     PFN_GL_DELETEVERTEXARRAYS    DeleteVertexArrays;

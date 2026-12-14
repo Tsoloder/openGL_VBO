@@ -56,15 +56,21 @@ public:
     void   set_cull_faces(bool on) { cull_faces_ = on; }
 
     // 逐对象提交。几何与主渲染共用同一批 VAO，不需要重建。
-    void   submit(const GeometryHandle& h, Primitive prim, int kind, u32 block);
+    // index_offset 必须由调用方从池里现查：池紧凑之后 handle 里的旧值会过期。
+    void   submit(const GeometryHandle& h, Primitive prim, int kind, u32 block,
+                  u64 index_offset);
 
     // 读回一个像素并解码，同时恢复帧缓冲与视口
     bool   end(int px, int py, PickHitId& out);
 
+    // 带容差的读回：在 (2r+1)² 邻域里找离采样点最近的非空像素。
+    // 中心命中就直接用中心的，容差只在落空时生效；
+    // 否则点面的时候会被旁边的线抢走。
+    bool   end_near(int px, int py, int r, PickHitId& out);
+
     // 读回一整个矩形（窗口坐标，原点左上），返回去重前的 id 列表。
     // 框选靠它：真正被框住的像素才算命中，不再是包围盒相交。
     bool   read_region(int x, int y, int w, int h, std::vector<u32>& ids);
-
 private:
     Picker(const Picker&);
     Picker& operator=(const Picker&);

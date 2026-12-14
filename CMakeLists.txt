@@ -31,12 +31,14 @@ add_library(meshview_core STATIC
     src/preprocess/gen_grid.cpp
     src/render/gl_loader.cpp
     src/render/gl33_device.cpp
+    src/render/geom_pool.cpp
     src/render/picker.cpp
     src/render/scheduler.cpp
     src/io/openfoam.cpp
     src/io/hdf5_lite.cpp
     src/io/cgns.cpp
     src/preprocess/openfoam_pack.cpp
+    src/io/stl.cpp
 )
 
 target_include_directories(meshview_core PUBLIC

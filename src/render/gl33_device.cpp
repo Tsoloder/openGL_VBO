@@ -87,7 +87,8 @@ DrawStyle::DrawStyle()
 // ---------------------------------------------------------------------------
 GeometryHandle::GeometryHandle()
     : vao(0), vbo(0), ibo(0), index_count(0),
-      index_type(GL_UNSIGNED_INT), origin(), extent(1, 1, 1) {}
+      index_type(GL_UNSIGNED_INT), origin(), extent(1, 1, 1),
+      seg(), index_offset(0) {}
 
 // ---------------------------------------------------------------------------
 static const char* kVS =
@@ -259,87 +260,166 @@ Status RenderDevice::init(gl::ProcResolver resolver) {
     api_.DeleteShader(fs);
 
     ready_ = true;
+    // 两个池分开开：静态驻留数据进显存，临时草稿走主存 pinned 映射。
+    // 临时池起步小，切片这类几何量随网格规模变，按需长。
+    pool_static_.init(this, kPoolStatic, 32u << 20);
+    pool_scratch_.init(this, kPoolScratch, 4u << 20);
     log_info("GL ready: %s | %s", renderer_, version_);
+    return kOk;
+}
+
+void RenderDevice::shutdown_pools() {
+    pool_static_.shutdown();
+    pool_scratch_.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 几何池化：所有几何字节落在池的 slab 里，VAO 只记录段偏移。
+// 删一段就是标墓碑，不产生任何 buffer 生命周期开销。
+// ---------------------------------------------------------------------------
+Status RenderDevice::build_vao(GeomPool& pool, const GeomSeg& seg, const SegPlace& place,
+                               u64 index_count, gl::GLenum index_type,
+                               GeometryHandle& out) {
+    if (!ready_) return kInvalidArg;
+    const gl::GLuint vbuf = pool.vbo_of(seg);
+    if (!vbuf) return kInvalidArg;
+
+    api_.GenVertexArrays(1, &out.vao);
+    api_.BindVertexArray(out.vao);
+
+    // 顶点缓冲是池的 slab，段在里面的起始偏移进 attrib pointer
+    api_.BindBuffer(GL_ARRAY_BUFFER, vbuf);
+    api_.EnableVertexAttribArray(0);
+    api_.VertexAttribPointer(0, 3, GL_UNSIGNED_SHORT, GL_TRUE, 8,
+                             (const void*)(std::size_t)place.v_off);
+    // 第 4 个 u16：归一化的场值（云图用），没有场数据时是 0
+    api_.EnableVertexAttribArray(1);
+    api_.VertexAttribPointer(1, 1, GL_UNSIGNED_SHORT, GL_TRUE, 8,
+                             (const void*)(std::size_t)(place.v_off + 6));
+
+    out.vbo = vbuf;
+    out.ibo = 0;
+    out.index_offset = 0;
+    out.index_type = index_type;
+    out.index_count = (gl::GLuint)index_count;
+    out.seg = seg;
+
+    if (place.i_bytes) {
+        // 索引进池后，数据起点不再是 0，DrawElements 靠 index_offset 定位
+        const gl::GLuint ibuf = pool.ibo_of(seg);
+        api_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibuf);
+        out.ibo = ibuf;
+        out.index_offset = place.i_off;
+    }
+
+    api_.BindVertexArray(0);
+    api_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    // 把 VAO 名字交给池：compact 改段偏移时要重新配置它
+    pool.attach_vao(seg, out.vao, index_type);
+    return kOk;
+}
+
+Status RenderDevice::create_in(GeomPool& pool, const void* verts, u64 vertex_bytes,
+                               const void* indices, u64 index_bytes,
+                               gl::GLenum index_type, GeometryHandle& out) {
+    if (!ready_) return kInvalidArg;
+    if (!verts || vertex_bytes == 0) return kInvalidArg;
+
+    GeomSeg seg;
+    SegPlace place;
+    const Status st = pool.alloc(verts, vertex_bytes, indices, index_bytes, seg, place);
+    if (st != kOk) return st;
+
+    // 索引条数：有索引时按索引宽度算，没索引时按顶点数（DrawArrays）
+    u64 count = 0;
+    if (place.i_bytes) {
+        const u32 esz = (index_type == GL_UNSIGNED_SHORT) ? 2u : 4u;
+        count = place.i_bytes / esz;
+    } else {
+        count = vertex_bytes / 8;
+    }
+
+    GeometryHandle tmp;
+    if (build_vao(pool, seg, place, count, index_type, tmp) != kOk) {
+        pool.release(seg);
+        return kOutOfMemory;
+    }
+    out = tmp;
     return kOk;
 }
 
 Status RenderDevice::create_geometry(const void* verts, u64 vertex_bytes,
                                      const void* indices, u64 index_bytes,
                                      gl::GLenum index_type, GeometryHandle& out) {
+    return create_in(pool_static_, verts, vertex_bytes, indices, index_bytes,
+                     index_type, out);
+}
+
+Status RenderDevice::create_geometry_scratch(const void* verts, u64 vertex_bytes,
+                                            const void* indices, u64 index_bytes,
+                                            gl::GLenum index_type, GeometryHandle& out) {
+    return create_in(pool_scratch_, verts, vertex_bytes, indices, index_bytes,
+                     index_type, out);
+}
+
+Status RenderDevice::reset_scratch() {
     if (!ready_) return kInvalidArg;
-    if (!verts || vertex_bytes == 0) return kInvalidArg;
+    return pool_scratch_.reset();
+}
 
-    api_.GenVertexArrays(1, &out.vao);
-    api_.BindVertexArray(out.vao);
+Status RenderDevice::compact_static() {
+    if (!ready_) return kInvalidArg;
+    return pool_static_.compact();
+}
 
-    api_.GenBuffers(1, &out.vbo);
-    api_.BindBuffer(GL_ARRAY_BUFFER, out.vbo);
-    api_.BufferData(GL_ARRAY_BUFFER, (gl::GLsizeiptr)vertex_bytes, verts, GL_STATIC_DRAW);
-
-    // 位置：u16 x3，归一化到 [0,1]
-    api_.EnableVertexAttribArray(0);
-    api_.VertexAttribPointer(0, 3, GL_UNSIGNED_SHORT, GL_TRUE, 8, (const void*)0);
-    // 第 4 个 u16：归一化的场值（云图用），没有场数据时是 0
-    api_.EnableVertexAttribArray(1);
-    api_.VertexAttribPointer(1, 1, GL_UNSIGNED_SHORT, GL_TRUE, 8, (const void*)6);
-
-    out.index_type = index_type;
-    if (indices && index_bytes) {
-        api_.GenBuffers(1, &out.ibo);
-        api_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, out.ibo);
-        api_.BufferData(GL_ELEMENT_ARRAY_BUFFER, (gl::GLsizeiptr)index_bytes,
-                        indices, GL_STATIC_DRAW);
-        const u32 esz = (index_type == GL_UNSIGNED_SHORT) ? 2u : 4u;
-        out.index_count = (gl::GLuint)(index_bytes / esz);
-    } else {
-        out.ibo = 0;
-        out.index_count = (gl::GLuint)(vertex_bytes / 8);
-    }
-
-    api_.BindVertexArray(0);
-    return kOk;
+u64 RenderDevice::index_offset_of(const GeometryHandle& h) const {
+    if (h.seg.null()) return h.index_offset;
+    if (h.seg.pool == (u32)kPoolScratch) return pool_scratch_.index_offset_of(h.seg);
+    return pool_static_.index_offset_of(h.seg);
 }
 
 Status RenderDevice::create_geometry_shared(const GeometryHandle& src,
-                                           const void* indices, u64 index_bytes,
-                                           gl::GLenum index_type,
-                                           GeometryHandle& out) {
-    if (!ready_ || src.vbo == 0) return kInvalidArg;
+                                            const void* indices, u64 index_bytes,
+                                            gl::GLenum index_type, GeometryHandle& out) {
+    if (!ready_ || src.seg.null()) return kInvalidArg;
 
-    api_.GenVertexArrays(1, &out.vao);
-    api_.BindVertexArray(out.vao);
+    GeomPool& pool = (src.seg.pool == (u32)kPoolScratch) ? pool_scratch_ : pool_static_;
+    GeomSeg seg;
+    SegPlace place;
+    const Status st = pool.alloc_shared(src.seg, indices, index_bytes, seg, place);
+    if (st != kOk) return st;
 
-    api_.BindBuffer(GL_ARRAY_BUFFER, src.vbo);
-    api_.EnableVertexAttribArray(0);
-    api_.VertexAttribPointer(0, 3, GL_UNSIGNED_SHORT, GL_TRUE, 8, (const void*)0);
-    api_.EnableVertexAttribArray(1);
-    api_.VertexAttribPointer(1, 1, GL_UNSIGNED_SHORT, GL_TRUE, 8, (const void*)6);
-
-    out.index_type = index_type;
-    out.vbo = 0;                 // 不拥有，避免被误删
-    if (indices && index_bytes) {
-        api_.GenBuffers(1, &out.ibo);
-        api_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, out.ibo);
-        api_.BufferData(GL_ELEMENT_ARRAY_BUFFER, (gl::GLsizeiptr)index_bytes,
-                        indices, GL_STATIC_DRAW);
+    u64 count = 0;
+    if (place.i_bytes) {
         const u32 esz = (index_type == GL_UNSIGNED_SHORT) ? 2u : 4u;
-        out.index_count = (gl::GLuint)(index_bytes / esz);
+        count = place.i_bytes / esz;
     } else {
-        out.ibo = 0;
-        out.index_count = src.index_count;
+        count = place.v_bytes / 8;
     }
 
-    api_.BindVertexArray(0);
+    GeometryHandle tmp;
+    if (build_vao(pool, seg, place, count, index_type, tmp) != kOk) {
+        pool.release(seg);
+        return kOutOfMemory;
+    }
+    out = tmp;
     return kOk;
 }
 
 void RenderDevice::destroy_geometry(GeometryHandle& h) {
-    if (!ready_) return;
-    if (h.ibo) api_.DeleteBuffers(1, &h.ibo);
-    if (h.vbo) api_.DeleteBuffers(1, &h.vbo);
-    if (h.vao) api_.DeleteVertexArrays(1, &h.vao);
-    h.vbo = h.ibo = h.vao = 0;
-    h.index_count = 0;
+    if (ready_) {
+        if (h.vao) api_.DeleteVertexArrays(1, &h.vao);
+        if (!h.seg.null()) {
+            if (h.seg.pool == (u32)kPoolStatic) {
+                pool_static_.detach_vao(h.seg);
+                pool_static_.release(h.seg);
+            } else if (h.seg.pool == (u32)kPoolScratch) {
+                pool_scratch_.detach_vao(h.seg);
+                pool_scratch_.release(h.seg);
+            }
+        }
+    }
+    h = GeometryHandle();
 }
 
 void RenderDevice::begin_frame(int width, int height, const f32 bg[4]) {
@@ -434,7 +514,9 @@ void RenderDevice::draw_styled(const GeometryHandle& h, Primitive prim,
 
     api_.BindVertexArray(h.vao);
     if (h.ibo) {
-        api_.DrawElements(mode, (gl::GLsizei)h.index_count, h.index_type, (const void*)0);
+        // 索引起点问池要。compact 之后 handle 里的旧值会过期。
+        api_.DrawElements(mode, (gl::GLsizei)h.index_count, h.index_type,
+                          (const void*)(std::size_t)index_offset_of(h));
     } else {
         api_.DrawArrays(mode, 0, (gl::GLsizei)h.index_count);
     }

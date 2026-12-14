@@ -102,6 +102,30 @@ public:
     bool     entity_visible(mvw::u32 id) const;
     // 体网格内部面（实体名 "interior"）的显隐。默认关：全展开就是亿级图元。
     void     set_show_interior(bool on);
+    // 把一个块的几何从显存里撤掉：段归还池，绘制与拾取都看不到它。
+    // 包本身是只读 mmap，不受影响，所以可以随时 reload 回来。
+    bool     drop_block(mvw::u32 b);
+    // 从包里把某个块的几何重新上传。这是增删能力的回程验证。
+    bool     reload_block(mvw::u32 b);
+    // 把场景用到的所有几何段还给池。重载包、整理碎片前都要先走这一步，
+    // 否则 geoms_.clear() 只是把句柄丢掉，段还挂在池里。
+    void     release_all_geometry();
+    // 静态池碎片整理：全释放后按包重传。低频操作，代价是一次全量上传。
+    bool     defrag();
+    // 静态池段级紧凑：不重传，直接把活段搬到新 buffer，空洞彻底还回去。
+    bool     compact_pool();
+
+    // ---- 数模层（CAD）----
+    // 数模不存包，运行时从 STL 读入，作为独立实体挂到实体树上。
+    // 实体 id 从包内实体数往后接，所以树里网格与数模能共存、各自显隐。
+    bool     load_cad_stl(const QString& path, QString* error);
+    bool     clear_cad();
+    bool     has_cad() const { return !cad_entities_.empty(); }
+    // 数模面与网格的关联：按三角形到块包围盒的贴近程度统计，
+    // 给出“这个数模面主要贴着哪些块”。选中数模面时用亮框标出来。
+    void     compute_cad_links();
+    void     update_cad_highlight();
+    void     print_cad_links() const;
 
     // ---- 拾取与选择（需求 §二） ----
     void set_pick_mask(int mask);
@@ -133,6 +157,12 @@ public:
     void get_selected_center(double* xyz) const;
     void set_camera_distance_scale(float s);   // 验收截图用：调相机远近
     void render_once();                        // 同步渲染一帧并等 GPU 完成（基准测试用）
+    // 诊断：在屏幕点周围读回一块 ID 缓冲，数里面面/线/点各占多少像素。
+    // 1 像素宽的线很难精确点中，这个用来分辨“线没提交”和“点没落在线上”。
+    void pick_scan(int px, int py, int r);
+    // 显存池快照：slab 数、活段数、已用与墓碑字节。
+    // 反复拖切片/改相机距离之后看这个，能看出空洞有没有被复用。
+    void print_pool_report();
 
     // 状态文本（供状态栏）
     QString hover_text() const { return hover_text_; }
@@ -181,6 +211,7 @@ private:
 
     bool build_scene();
     void build_block_boxes();
+    void build_one_block_box(mvw::u32 b);   // 单块边界框，build_block_boxes 与 reload 共用
     void build_axes();
     void draw_frame(const mvw::Mat4& vp);
     bool project_to_screen(const double p[3], const mvw::Mat4& vp,
@@ -221,6 +252,8 @@ private:
     // 1 亿三角形全画一遍要 22 ms，射线通常只穿过 2~4 块，能降到 1~2 ms。
     bool begin_id_pass(int px = -1, int py = -1);
     void rebuild_normals();        // 按当前相机距离重建法向量线段（长度屏幕恒定）
+    // 数模的 CPU 射线拾取（ID 缓冲的 block 字段装不下 CAD 序号）
+    bool pick_cad(const double eye[3], const double dir[3], PickResult* out) const;
 
     mvw::RenderDevice    dev_;
     mvw::PackReader      pack_;
@@ -246,6 +279,28 @@ private:
     // 该块的 face lod 级有没有几何
     bool face_lod_available(mvw::u32 b, int lod) const;
     std::vector<GeomSet>  geoms_;         // 下标 = 块号
+    // 数模层的几何与实体。数模不进包，运行时从 STL 读。
+    // CPU 副本只给射线拾取用：ID 缓冲的 block 字段被网格块号和切片占满了，
+    // 再塞 CAD 序号会撞车；数模面数不多，几千个三角形直接暴力求交就够。
+    struct CadGeom {
+        mvw::u32 ent;                    // 挂的实体 id
+        mvw::GeometryHandle face;        // 三角面
+        mvw::GeometryHandle line;        // 边界线（只出现一次的边）
+        mvw::GeometryHandle point;       // 去重后的顶点
+        std::vector<mvw::f32> cpu_verts; // 世界坐标 xyz
+        std::vector<mvw::u32> cpu_tris;
+        CadGeom() : ent(0xFFFFFFFFu) {}
+    };
+    std::vector<CadGeom>            cad_geom_;
+    std::vector<mvw::EntityRecord>  cad_entities_;
+    struct CadLink {
+        mvw::u32 cad_ent;
+        std::vector<mvw::u32> blocks;      // 按贴近三角形数降序
+        std::vector<mvw::u32> mesh_ents;   // 这些块对应的网格面实体
+        std::vector<mvw::u32> counts;      // 每个块的贴近三角形数
+    };
+    std::vector<CadLink>  cad_links_;
+    std::vector<mvw::u32> cad_highlight_blocks_;
     std::vector<float>    block_radius_;  // 块的包围球半径，线抽稀要用
     std::vector<int>      quads_;         // 每块的边界四边形数（估网格密度）
     std::vector<mvw::u32> block_entity_;  // 块 -> 实体 id

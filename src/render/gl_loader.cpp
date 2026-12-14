@@ -46,6 +46,7 @@ int load_api(Api& api, ProcResolver resolver) {
     MVW_GET(BindBuffer, PFN_GL_BINDBUFFER, "glBindBuffer");
     MVW_GET(BufferData, PFN_GL_BUFFERDATA, "glBufferData");
     MVW_GET(BufferSubData, PFN_GL_BUFFERSUBDATA, "glBufferSubData");
+    MVW_GET(CopyBufferSubData, PFN_GL_COPYBUFFERSUBDATA, "glCopyBufferSubData");
 
     MVW_GET(GenVertexArrays, PFN_GL_GENVERTEXARRAYS, "glGenVertexArrays");
     MVW_GET(DeleteVertexArrays, PFN_GL_DELETEVERTEXARRAYS, "glDeleteVertexArrays");

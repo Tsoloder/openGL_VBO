@@ -134,6 +134,7 @@ static void run_shot_mode(ViewerWidget* view, const QString& dir, int stdView,
     std::function<void(size_t)>* runner = new std::function<void(size_t)>();
     *runner = [view, dir, steps, runner, stdView, pivot](size_t i) {
         if (i >= steps.size()) {
+            view->print_pool_report();
             qApp->quit();
             return;
         }
@@ -208,6 +209,7 @@ static void run_bench(ViewerWidget* view, int frames) {
         view->set_camera_distance_scale(0.10f);
         view->render_once();
         measure_frames(view, "near", frames);
+        view->print_pool_report();
         qApp->quit();
     });
 }
@@ -680,10 +682,18 @@ int main(int argc, char** argv) {
     bool wantCell = false;  // --cell=<n>：高亮某个表面单元的 12 条边
     unsigned wantCellId = 0;
     QString openAfter;      // 运行期加载：等 GL 就绪后再 load，模拟菜单打开
+    QString cadPath;        // --cad=<path>：数模 STL，运行时挂到实体树上
     int wantView = -1;      // 标准视角（-1 = 不改）
     bool wantPivot = false; // --pivot=x,y,z：把坐标原点直接放到指定位置
     bool wantInterior = false; // --interior：展开体网格内部面（亿级图元）
     bool wantPivotAt = false;  // --pivot-at=x,y：模拟 Alt+左键把原点搬到鼠标处
+    int wantDrop = -1;         // --drop=<块号|起-止>：把该范围块的几何从显存里撤掉
+    int wantDropTo = -1;
+    bool wantReload = false;   // --reload：把上一步删掉的块重新上传
+    bool wantDefrag = false;   // --defrag：整理静态池碎片（全释放后重传）
+    bool wantCompact = false;  // --compact：段级紧凑（搬段，不重传）
+    bool wantScan = false;     // --pickscan=px,py,r：数一块 ID 缓冲里各类像素的占比
+    int scanPx = 0, scanPy = 0, scanR = 6;
     int pivotAtPx = 0, pivotAtPy = 0;
     double pivotXYZ[3] = { 0.0, 0.0, 0.0 };
     for (int i = 1; i < argc; ++i) {
@@ -725,7 +735,29 @@ int main(int argc, char** argv) {
         }
         if (a.startsWith("--hide=")) { hideName = a.mid(7); continue; }
         if (a.startsWith("--open-after=")) { openAfter = a.mid(13); continue; }
+        if (a.startsWith("--cad=")) { cadPath = a.mid(6); continue; }
         if (a.startsWith("--view=")) { wantView = a.mid(7).toInt(); continue; }
+        if (a.startsWith("--drop=")) {
+            // 支持单块（32）与范围（24-63），范围用于验证批量删除
+            const QString v = a.mid(7);
+            const int dash = v.indexOf('-');
+            if (dash > 0) { wantDrop = v.left(dash).toInt(); wantDropTo = v.mid(dash + 1).toInt(); }
+            else          { wantDrop = v.toInt(); wantDropTo = wantDrop; }
+            continue;
+        }
+        if (a == "--reload") { wantReload = true; continue; }
+        if (a == "--defrag") { wantDefrag = true; continue; }
+        if (a == "--compact") { wantCompact = true; continue; }
+        if (a.startsWith("--pickscan=")) {
+            const QStringList ab = a.mid(11).split(',');
+            if (ab.size() >= 2) {
+                scanPx = ab[0].toInt();
+                scanPy = ab[1].toInt();
+                if (ab.size() >= 3) scanR = ab[2].toInt();
+                wantScan = true;
+            }
+            continue;
+        }
         if (a.startsWith("--pivot-at=")) {
             const QStringList ab = a.mid(11).split(',');
             if (ab.size() == 2) {
@@ -818,6 +850,18 @@ int main(int argc, char** argv) {
                 item->setCheckState(0, Qt::Unchecked);
         }
     }
+    // 数模先入场景、再重建实体树：树里才能看到数模节点，后面的 --select 也才能选中它
+    if (!cadPath.isEmpty()) {
+        QString err;
+        const bool ok = view->load_cad_stl(cadPath, &err);
+        std::fprintf(stderr, "[cad] %s -> %s%s%s\n", cadPath.toUtf8().constData(),
+                     ok ? "ok" : "fail",
+                     ok ? "" : " : ", ok ? "" : err.toUtf8().constData());
+        if (ok) {
+            rebuild_tree();
+            view->print_pool_report();
+        }
+    }
     if (!selectName.isEmpty()) {
         // 拓扑联动验证：把名字匹配的实体都选上，看高亮边是不是沿面展开
         const QByteArray want = selectName.toUtf8();
@@ -837,6 +881,47 @@ int main(int argc, char** argv) {
                      pivotAtPx, pivotAtPy, ok ? "ok" : "miss");
     }
     if (wantCell) view->set_link_cell(wantCellId);
+    if (wantDrop >= 0) {
+        const int to = (wantDropTo >= wantDrop) ? wantDropTo : wantDrop;
+        int okn = 0;
+        for (int b = wantDrop; b <= to; ++b)
+            if (view->drop_block((u32)b)) ++okn;
+        std::fprintf(stderr, "[drop] block=%d..%d -> %d ok\n", wantDrop, to, okn);
+        view->print_pool_report();
+        if (wantReload) {
+            int rkn = 0;
+            for (int b = wantDrop; b <= to; ++b)
+                if (view->reload_block((u32)b)) ++rkn;
+            std::fprintf(stderr, "[reload] block=%d..%d -> %d ok\n", wantDrop, to, rkn);
+            view->print_pool_report();
+        }
+    }
+    if (wantCompact) {
+        const bool ok = view->compact_pool();
+        std::fprintf(stderr, "[compact] -> %s\n", ok ? "ok" : "fail");
+        view->print_pool_report();
+    }
+    if (wantDefrag) {
+        const bool ok = view->defrag();
+        std::fprintf(stderr, "[defrag] -> %s\n", ok ? "ok" : "fail");
+        view->print_pool_report();
+    }
+    if (wantScan) {
+        // 同一位置扫两遍：只选线，与面+线。对比就能看出线到底进没进 ID 缓冲。
+        const int masks[2] = { kPickEdge, kPickFace | kPickEdge };
+        for (int m = 0; m < 2; ++m) {
+            DisplayOptions o = view->options();
+            o.pick_mask = masks[m];
+            o.show_faces = true;
+            o.show_edges = true;
+            o.face_mode = kFaceSolidWire;
+            view->set_options(o);
+            view->reset_view();
+            view->render_once();     // last_reqs_ 要有值，否则 ID 渲染不提交任何块
+            std::fprintf(stderr, "[scan] mask=%d\n", masks[m]);
+            view->pick_scan(scanPx, scanPy, scanR);
+        }
+    }
     if (wantView >= 0) view->set_standard_view(wantView);
     if (!shotDir.isEmpty()) run_shot_mode(view, shotDir, wantView, wantPivot ? pivotXYZ : 0);
     else if (benchFrames > 0) run_bench(view, benchFrames);
