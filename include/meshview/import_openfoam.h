@@ -96,6 +96,11 @@ struct PackExtras {
     // 均匀结构网格不用给（dim/grid_cell 已经能隐式生成），省体积。
     const std::vector<u32>* cell_offsets;
     const std::vector<u32>* cell_nodes;
+    // v11：结构化索引空间。为 true 时忽略 cell_offsets/cell_nodes/cell_centers，
+    // 由打包器按 cell_dim 划分索引区间、现算单元中心与连接。
+    bool structured;
+    u32  cell_dim[3];        // 单元数 nx,ny,nz
+    const std::vector<f64>* structured_points;   // 节点坐标（结构化网格的全部点）
     // 结构化网格参数（可选）
     const StructPackParams* struct_params;
     // 网格类型（可选）：kGridStructured/kGridUnstructured/kGridHybrid，-1 = 看面表自动判
@@ -103,7 +108,10 @@ struct PackExtras {
 
     PackExtras()
         : cell_centers(0), node_scalar(0), face_bc(0),
-          cell_offsets(0), cell_nodes(0), struct_params(0), grid_type(-1) {}
+          cell_offsets(0), cell_nodes(0),
+          structured(false), structured_points(0), struct_params(0), grid_type(-1) {
+        cell_dim[0] = cell_dim[1] = cell_dim[2] = 0;
+    }
 };
 
 Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,

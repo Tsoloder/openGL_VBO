@@ -1287,6 +1287,23 @@ bool ViewerWidget::cell_topology(u32 block, const CellTopoAux** th, const BlockR
     const CellTopoAux* h = (const CellTopoAux*)aux;
     if (h->ncell == 0 || h->nnode == 0) return false;
 
+    // v11：结构化索引空间。没有连接数组，连接与全局号由描述字段推出。
+    if (h->format == 1) {
+        if (h->sdim[0] == 0 || h->sdim[1] == 0 || h->sdim[2] == 0) return false;
+        if (h->snode[0] == 0 || h->snode[1] == 0 || h->snode[2] == 0) return false;
+        if ((u64)h->snode[0] * h->snode[1] * h->snode[2] != (u64)h->nnode) return false;
+        const void* vtx = pack_.block_vertex(ri);
+        if (!vtx || r->vertex_bytes < (u64)h->nnode * 6) return false;
+        if (th) *th = h;
+        if (rec) *rec = r;
+        if (pos) *pos = (const u16*)vtx;
+        if (cell_off) *cell_off = 0;
+        if (cell_node) *cell_node = 0;
+        if (cell_global) *cell_global = 0;
+        if (node_global) *node_global = 0;
+        return true;
+    }
+
     const u64 end_off = (u64)h->off_cell_off + (u64)(h->ncell + 1) * 4;
     const u64 end_glob = (u64)h->off_cell_global + (u64)h->ncell * 4;
     if (end_off > ab || end_glob > ab) return false;
@@ -2632,6 +2649,50 @@ void ViewerWidget::rebuild_slice_topo(bool any_plane) {
         const u32* nglob = 0;
         if (!cell_topology(b, &th, &rec, &pos, &coff, &cnode, &cglob, &nglob)) continue;
 
+        // v11：结构化记录的连接与全局号不存在，按索引空间在块内临时展开。
+        // 展开规模就是本块单元数，用完即释放，不进包、不常驻。
+        std::vector<u32> soff, snode, sglob, snglob;
+        u32 ncell_b = th->ncell;
+        if (th->format == 1) {
+            const u32 dx = th->sdim[0], dy = th->sdim[1], dz = th->sdim[2];
+            const u32 nxb = th->snode[0], nyb = th->snode[1];
+            if (dx == 0 || dy == 0 || dz == 0 || nxb == 0 || nyb == 0) continue;
+            ncell_b = dx * dy * dz;
+            snglob.resize(th->nnode);
+            for (u32 kk = 0; kk < th->snode[2]; ++kk)
+                for (u32 jj = 0; jj < nyb; ++jj)
+                    for (u32 ii = 0; ii < nxb; ++ii) {
+                        const u32 l = (kk * nyb + jj) * nxb + ii;
+                        snglob[l] = ((th->nbase[2] + kk) * th->gnode[1] + th->nbase[1] + jj)
+                                    * th->gnode[0] + th->nbase[0] + ii;
+                    }
+            soff.resize((size_t)ncell_b + 1);
+            snode.resize((size_t)ncell_b * 8);
+            sglob.resize(ncell_b);
+            u32 off = 0;
+            for (u32 c = 0; c < ncell_b; ++c) {
+                const u32 ii = c % dx;
+                const u32 jj = (c / dx) % dy;
+                const u32 kk = c / (dx * dy);
+                const u32 l0 = (kk * nyb + jj) * nxb + ii;
+                const u32 li[8] = {
+                    l0, l0 + 1, l0 + 1 + nxb, l0 + nxb,
+                    l0 + nxb * nyb, l0 + 1 + nxb * nyb,
+                    l0 + 1 + nxb + nxb * nyb, l0 + nxb + nxb * nyb
+                };
+                for (int q = 0; q < 8; ++q) snode[(size_t)c * 8 + q] = li[q];
+                soff[c] = off;
+                off += 8;
+                sglob[c] = ((th->sbase[2] + kk) * th->gcell[1] + th->sbase[1] + jj)
+                           * th->gcell[0] + th->sbase[0] + ii;
+            }
+            soff[ncell_b] = off;
+            coff = soff.data();
+            cnode = snode.data();
+            cglob = sglob.data();
+            nglob = snglob.data();
+        }
+
         // 块包围盒预筛：八个角点同号就不碰
         {
             f64 dmin = 1e300, dmax = -1e300;
@@ -2650,7 +2711,7 @@ void ViewerWidget::rebuild_slice_topo(bool any_plane) {
         const f64 ox = rec->origin[0], oy = rec->origin[1], oz = rec->origin[2];
         const f64 sx = rec->scale[0], sy = rec->scale[1], sz = rec->scale[2];
 
-        for (u32 c = 0; c < th->ncell; ++c) {
+        for (u32 c = 0; c < ncell_b; ++c) {
             const u32 b0 = coff[c];
             const u32 e0 = coff[c + 1];
             const u32 npe = (e0 > b0) ? (e0 - b0) : 0;

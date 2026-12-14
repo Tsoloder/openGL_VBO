@@ -80,8 +80,17 @@ struct CgnsMesh {
     f64  grid_cell;
     bool uniform;
 
+    // 结构化 Zone：单元按索引空间惰性生成，cell_offsets/cell_nodes 故意留空，
+    // 避免 1 亿节点时先铺出 3.2 GB 的单元表。cell_dim 是单元数（ni-1, nj-1, nk-1）。
+    bool structured;
+    u32  cell_dim[3];
+
     u64 node_count() const { return points.size() / 3; }
-    u64 cell_count() const { return cell_offsets.empty() ? 0 : cell_offsets.size() - 1; }
+    u64 cell_count() const {
+        if (structured)
+            return (u64)cell_dim[0] * (u64)cell_dim[1] * (u64)cell_dim[2];
+        return cell_offsets.empty() ? 0 : cell_offsets.size() - 1;
+    }
     u64 face_count() const { return face_offsets.empty() ? 0 : face_offsets.size() - 1; }
     void clear();
 };

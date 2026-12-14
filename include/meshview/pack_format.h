@@ -24,7 +24,7 @@
 namespace mvw {
 
 static const char kPackMagic[8] = { 'M','V','B','O','P','A','C','K' };
-static const u32  kPackVersion  = 10;
+static const u32  kPackVersion  = 11;
 
 static const u32 kAlignBytes    = 4096;
 static const u32 kNoEntity      = 0xFFFFFFFFu;
@@ -203,6 +203,20 @@ struct CellTopoAux {
     u32 off_cell_global;  // u32 × ncell
     u32 off_node_global;  // u32 × nnode（局部节点号 → 全局节点号）
     u32 max_npe;          // 本块单元最大节点数（切片预筛用）
+    // v11：0 = 显式（上面的数组都在）；1 = 结构化索引空间。
+    // 结构化时不存连接与全局号，全部由 sdim/sbase/snode/nbase/gcell/gnode 推出：
+    //   局部单元号 c  → (ii,jj,kk) = (c%sdim[0], (c/sdim[0])%sdim[1], ...)
+    //   全局单元号 = ((sbase[2]+kk)*gcell[1] + sbase[1]+jj)*gcell[0] + sbase[0]+ii
+    //   局部节点号 = (kk*snode[1] + jj)*snode[0] + ii
+    //   全局节点号 = ((nbase[2]+kk)*gnode[1] + nbase[1]+jj)*gnode[0] + nbase[0]+ii
+    // 顶点区是 snode 三向的节点坐标（u16 × 3，stride 6）。
+    u32 format;
+    u32 sdim[3];          // 本块单元数
+    u32 sbase[3];         // 本块单元在全局索引空间的起点
+    u32 snode[3];         // 本块节点数（= sdim + 1）
+    u32 nbase[3];         // 本块节点在全局索引空间的起点
+    u32 gcell[3];         // 全局单元数
+    u32 gnode[3];         // 全局节点数（= gcell + 1）
 };
 
 } // namespace mvw

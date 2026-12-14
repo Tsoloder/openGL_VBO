@@ -28,6 +28,8 @@ void CgnsMesh::clear() {
     node_scalar.clear();
     scalar_raw.clear();
     fields.clear();
+    structured = false;
+    cell_dim[0] = cell_dim[1] = cell_dim[2] = 0;
     scalar_min = 0.0;
     scalar_max = 1.0;
     for (int i = 0; i < 3; ++i) { dim[i] = 0; grid_origin[i] = 0.0; }
@@ -224,6 +226,92 @@ static void read_flow_fields(const h5::File& f, const std::string& zroot,
 }
 
 // ---------------------------------------------------------------------------
+// 2D 结构化 Zone：VertexSize 只有两个分量。CGNS 里这种 Zone 是一张面网格，
+// 每个 (i,j) 方格就是一个四边形单元。这里把它接成「每个四边形一个伪单元」，
+// 后面合并/打包/云图/拾取全部复用同一条通路；体积类能力（切片、体内查询）不适用。
+// ---------------------------------------------------------------------------
+static Status read_structured_2d(const h5::File& f, const std::string& zroot,
+                                 const std::vector<i64>& zdata, CgnsMesh& out) {
+    const u64 ni = (u64)zdata[0];
+    const u64 nj = (u64)zdata[1];
+    if (ni < 2 || nj < 2) {
+        log_error("2D 结构化 Zone 的 VertexSize=[%llu,%llu] 退化",
+                  (unsigned long long)ni, (unsigned long long)nj);
+        return kUnsupported;
+    }
+    const u64 npt = ni * nj;
+
+    const char* ax[3] = { "CoordinateX", "CoordinateY", "CoordinateZ" };
+    std::vector<f64> c[3];
+    for (int a = 0; a < 3; ++a) {
+        const std::string p = zroot + "/GridCoordinates/" + ax[a];
+        const Status s = read_data_f64(f, p.c_str(), c[a]);
+        if (s != kOk) {
+            log_error("读不到 %s: %s", ax[a], status_name(s));
+            return s;
+        }
+        if (c[a].size() != (size_t)npt) {
+            log_error("%s 有 %llu 个值，按 VertexSize 应为 %llu（带 Rind 的暂不支持）",
+                      ax[a], (unsigned long long)c[a].size(), (unsigned long long)npt);
+            return kUnsupported;
+        }
+    }
+    out.points.resize((size_t)npt * 3);
+    for (u64 v = 0; v < npt; ++v) {
+        out.points[(size_t)v * 3 + 0] = c[0][(size_t)v];
+        out.points[(size_t)v * 3 + 1] = c[1][(size_t)v];
+        out.points[(size_t)v * 3 + 2] = c[2][(size_t)v];
+    }
+
+    const u32 ncx = (u32)(ni - 1);
+    const u32 ncy = (u32)(nj - 1);
+    const u64 ncells = (u64)ncx * ncy;
+
+    // 单元：每个方格 4 个节点
+    out.cell_offsets.reserve((size_t)ncells + 1);
+    out.cell_nodes.reserve((size_t)ncells * 4);
+    out.cell_centers.resize((size_t)ncells * 3, 0.0);
+    out.cell_offsets.push_back(0);
+    u64 ci = 0;
+    for (u32 j = 0; j < ncy; ++j)
+        for (u32 i = 0; i < ncx; ++i, ++ci) {
+            const u32 n0 = (u32)((u64)j * ni + i);
+            const u32 v[4] = { n0, n0 + 1, n0 + 1 + (u32)ni, n0 + (u32)ni };
+            f64 sx = 0, sy = 0, sz = 0;
+            for (int q = 0; q < 4; ++q) {
+                out.cell_nodes.push_back(v[q]);
+                sx += out.points[(size_t)v[q] * 3 + 0];
+                sy += out.points[(size_t)v[q] * 3 + 1];
+                sz += out.points[(size_t)v[q] * 3 + 2];
+            }
+            out.cell_offsets.push_back((u32)out.cell_nodes.size());
+            out.cell_centers[(size_t)ci * 3 + 0] = sx * 0.25;
+            out.cell_centers[(size_t)ci * 3 + 1] = sy * 0.25;
+            out.cell_centers[(size_t)ci * 3 + 2] = sz * 0.25;
+        }
+
+    // 边界面：整张面网格，每个单元一张四边形
+    out.bc_names.push_back("surface");
+    out.face_offsets.push_back(0);
+    for (u64 c2 = 0; c2 < ncells; ++c2) {
+        for (int q = 0; q < 4; ++q)
+            out.face_verts.push_back(out.cell_nodes[(size_t)c2 * 4 + (size_t)q]);
+        out.face_offsets.push_back((u32)out.face_verts.size());
+        out.face_owner.push_back((u32)c2);
+        out.face_bc.push_back(0);
+    }
+
+    // 2D 没有体单元排布，不能当均匀体网格切片
+    out.dim[0] = out.dim[1] = out.dim[2] = 0;
+    out.grid_cell = 0.0;
+    out.uniform = false;
+    out.structured = false;
+
+    read_flow_fields(f, zroot, npt, ncells, out);
+    return kOk;
+}
+
+// ---------------------------------------------------------------------------
 // 结构化 Zone。CGNS 里结构化 Zone 的 data 是 VertexSize（节点数，不是单元数）：
 // 单元数 = VertexSize - 1，节点号 = (k*nj + j)*ni + i（i 最快）。这与
 // gen_grid 造出来的索引空间完全一致，所以后面的合并/打包/云图/拾取都能直接复用。
@@ -274,26 +362,16 @@ static Status read_structured_zone(const h5::File& f, const std::string& zroot,
 
     const u64 ncx = ni - 1, ncy = nj - 1, ncz = nk - 1;
     const u64 ncells = ncx * ncy * ncz;
+    (void)ncells;
     const u64 stride_x = 1, stride_y = ni, stride_z = ni * nj;
 
-    // ---- 单元表（单元号 = (k*ncy + j)*ncx + i）----
-    out.cell_offsets.reserve((size_t)ncells + 1);
-    out.cell_nodes.reserve((size_t)ncells * 8);
-    out.cell_offsets.push_back(0);
-    for (u64 k = 0; k < ncz; ++k)
-        for (u64 j = 0; j < ncy; ++j)
-            for (u64 i = 0; i < ncx; ++i) {
-                const u64 n0 = (k * nj + j) * ni + i;
-                out.cell_nodes.push_back((u32)(n0));
-                out.cell_nodes.push_back((u32)(n0 + stride_x));
-                out.cell_nodes.push_back((u32)(n0 + stride_x + stride_y));
-                out.cell_nodes.push_back((u32)(n0 + stride_y));
-                out.cell_nodes.push_back((u32)(n0 + stride_z));
-                out.cell_nodes.push_back((u32)(n0 + stride_x + stride_z));
-                out.cell_nodes.push_back((u32)(n0 + stride_x + stride_y + stride_z));
-                out.cell_nodes.push_back((u32)(n0 + stride_y + stride_z));
-                out.cell_offsets.push_back((u32)out.cell_nodes.size());
-            }
+    // ---- 单元表：v11 起不再实体化 ----
+    // 结构化网格的连接与单元号都是索引空间的算术结果，打包器按索引区间分块、
+    // 按需生成即可。1 亿节点时 cell_nodes 是 3.2 GB，这一步必须先省掉。
+    out.structured = true;
+    out.cell_dim[0] = (u32)ncx;
+    out.cell_dim[1] = (u32)ncy;
+    out.cell_dim[2] = (u32)ncz;
 
     // ---- 六个侧面的边界面 ----
     // 面的编号与 kHexaFaces 的六面体面顺序一致：
@@ -337,23 +415,9 @@ static Status read_structured_zone(const h5::File& f, const std::string& zroot,
                 }
     }
 
-    // ---- 单元中心：八个角点的平均（八叉树分块要用）----
-    out.cell_centers.resize((size_t)ncells * 3, 0.0);
-    for (u64 c = 0; c < ncells; ++c) {
-        const u32 b = out.cell_offsets[(size_t)c];
-        const u32 e = out.cell_offsets[(size_t)c + 1];
-        f64 sx = 0, sy = 0, sz = 0;
-        for (u32 k = b; k < e; ++k) {
-            const u32 v = out.cell_nodes[k];
-            sx += out.points[(size_t)v * 3 + 0];
-            sy += out.points[(size_t)v * 3 + 1];
-            sz += out.points[(size_t)v * 3 + 2];
-        }
-        const f64 inv = (e > b) ? 1.0 / (f64)(e - b) : 0.0;
-        out.cell_centers[(size_t)c * 3 + 0] = sx * inv;
-        out.cell_centers[(size_t)c * 3 + 1] = sy * inv;
-        out.cell_centers[(size_t)c * 3 + 2] = sz * inv;
-    }
+    // ---- 单元中心：v11 起不再物化 ----
+    // 均匀格用 origin + 索引算术，弯曲格由打包器在索引区间内按 8 个角点现算。
+    // 1 亿单元的中心数组是 2.4 GB，不能先铺出来。
 
     // ---- 是均匀轴对齐格吗 ----
     // header 里只有一个标量 grid_cell，所以三向间距必须相等；有扰动就不填，
@@ -442,6 +506,19 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
 
     // ---- 结构化 Zone：展开成 i 最快的索引空间，走与非结构同一条打包通路 ----
     if (out.zone_type == "Structured") {
+        // 2D：VertexSize 只有两个分量，整张 Zone 是一张面网格
+        if (zdata.size() == 2) {
+            const Status s2 = read_structured_2d(f, zroot, zdata, out);
+            if (s2 != kOk) return s2;
+            if (opt.verbose) {
+                log_info("CGNS: zone=%s type=Structured2D nodes=%llu cells=%llu faces=%llu",
+                         out.zone_name.c_str(),
+                         (unsigned long long)out.node_count(),
+                         (unsigned long long)out.cell_count(),
+                         (unsigned long long)out.face_count());
+            }
+            return kOk;
+        }
         const Status ss = read_structured_zone(f, zroot, zdata, out);
         if (ss != kOk) return ss;
         read_flow_fields(f, zroot, out.node_count(), out.cell_count(), out);
@@ -919,13 +996,20 @@ static void append_zone(CgnsMesh& dst, const CgnsMesh& src,
                         const std::string& prefix) {
     const u32 node_base = (u32)dst.node_count();
     const u32 cell_base = (u32)dst.cell_count();
+    // 单个结构化 Zone：保持惰性描述，不展开单元表。必须在取完两个 base 之后做，
+    // 否则 dst 的 cell_count 会先变成 576，把 owner 号整体偏移一格。
+    // 多 Zone 在调用前已经 materialize，src.structured 为 false。
+    if (src.structured && dst.points.empty() && dst.cell_offsets.empty()) {
+        dst.structured = true;
+        for (int a = 0; a < 3; ++a) dst.cell_dim[a] = src.cell_dim[a];
+    }
     const u32 bc_base   = (u32)dst.bc_names.size();
 
     dst.points.insert(dst.points.end(), src.points.begin(), src.points.end());
 
-    // 单元：offsets 整体平移
-    if (dst.cell_offsets.empty()) dst.cell_offsets.push_back(0);
-    const u32 cell_off_base = dst.cell_offsets.back();
+    // 单元：offsets 整体平移。结构化惰性路径下 src 没有单元表，也不该造一个假的 0。
+    if (!dst.structured && dst.cell_offsets.empty()) dst.cell_offsets.push_back(0);
+    const u32 cell_off_base = dst.cell_offsets.empty() ? 0u : dst.cell_offsets.back();
     for (size_t i = 0; i < src.cell_nodes.size(); ++i)
         dst.cell_nodes.push_back(src.cell_nodes[i] + node_base);
     for (size_t i = 1; i < src.cell_offsets.size(); ++i)
@@ -978,6 +1062,42 @@ static void append_zone(CgnsMesh& dst, const CgnsMesh& src,
     }
 }
 
+// 多 Zone 合并时，结构化 Zone 必须先转成显式单元表，才能和别的 Zone 拼在一起。
+// 单 Zone（也是 1 亿节点的主场景）走惰性路径，不经过这里。
+static void materialize_structured_cells(CgnsMesh& m) {
+    if (!m.structured) return;
+    const u32 nx = m.cell_dim[0], ny = m.cell_dim[1], nz = m.cell_dim[2];
+    if (nx == 0 || ny == 0 || nz == 0) return;
+    const u32 ni = nx + 1, nj = ny + 1;
+    const u64 ncells = (u64)nx * ny * nz;
+    m.cell_offsets.reserve((size_t)ncells + 1);
+    m.cell_nodes.reserve((size_t)ncells * 8);
+    m.cell_centers.resize((size_t)ncells * 3, 0.0);
+    m.cell_offsets.push_back(0);
+    u64 c = 0;
+    for (u32 k = 0; k < nz; ++k)
+        for (u32 j = 0; j < ny; ++j)
+            for (u32 i = 0; i < nx; ++i, ++c) {
+                const u32 n0 = (k * nj + j) * ni + i;
+                const u32 v[8] = {
+                    n0, n0 + 1, n0 + 1 + ni, n0 + ni,
+                    n0 + ni * nj, n0 + 1 + ni * nj, n0 + 1 + ni + ni * nj, n0 + ni + ni * nj
+                };
+                f64 sx = 0, sy = 0, sz = 0;
+                for (int q = 0; q < 8; ++q) {
+                    m.cell_nodes.push_back(v[q]);
+                    sx += m.points[(size_t)v[q] * 3 + 0];
+                    sy += m.points[(size_t)v[q] * 3 + 1];
+                    sz += m.points[(size_t)v[q] * 3 + 2];
+                }
+                m.cell_offsets.push_back((u32)m.cell_nodes.size());
+                m.cell_centers[(size_t)c * 3 + 0] = sx / 8.0;
+                m.cell_centers[(size_t)c * 3 + 1] = sy / 8.0;
+                m.cell_centers[(size_t)c * 3 + 2] = sz / 8.0;
+            }
+    m.structured = false;
+}
+
 // CGNS 有两种容器：ADF（1.x/2.x 时代的老存储）与 HDF5（3.1.4 起默认）。
 // 本读取器只做 HDF5。ADF 文件开头 8 字节里就有 "ADF"，先嗅一下，
 // 否则拿 HDF5 解析器去撞只会得到一个没意义的 kCorrupt。
@@ -1010,40 +1130,38 @@ Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt) {
         return st;
     }
 
-    // ---- 找 Base（取第一个名字里带 Base 的）----
+    // ---- 枚举所有 Base，再枚举每个 Base 下的 Zone ----
+    // 以前只取第一个名字带 Base 的组，多 Base 文件会静默漏数据。
+    // 判据统一成「下面有带 ZoneType 的组」，不靠名字。
     std::vector<std::string> root_kids;
     st = f.children(f.root(), root_kids);
     if (st != kOk) return st;
 
-    std::string base_name;
+    struct ZoneRef {
+        std::string base;
+        std::string zone;
+    };
+    std::vector<ZoneRef> zrefs;
     for (size_t i = 0; i < root_kids.size(); ++i) {
-        if (root_kids[i].find("Base") != std::string::npos) {
-            base_name = root_kids[i];
-            break;
+        const std::string& b = root_kids[i];
+        h5::ObjRef bref;
+        if (!f.find(b.c_str(), bref)) continue;
+        std::vector<std::string> kids;
+        if (f.children(bref, kids) != kOk) continue;
+        for (size_t k = 0; k < kids.size(); ++k) {
+            if (f.has((b + "/" + kids[k] + "/ZoneType").c_str())) {
+                ZoneRef zr;
+                zr.base = b;
+                zr.zone = kids[k];
+                zrefs.push_back(zr);
+            }
         }
     }
-    if (base_name.empty()) {
-        log_error("CGNS 里找不到 Base");
-        return kCorrupt;
-    }
-
-    // ---- 枚举所有 Zone：判据是下面有 ZoneType，不靠名字 ----
-    std::vector<std::string> base_kids;
-    h5::ObjRef base;
-    f.find(base_name.c_str(), base);
-    st = f.children(base, base_kids);
-    if (st != kOk) return st;
-
-    std::vector<std::string> zones;
-    for (size_t i = 0; i < base_kids.size(); ++i) {
-        const std::string& n = base_kids[i];
-        if (f.has((base_name + "/" + n + "/ZoneType").c_str()))
-            zones.push_back(n);
-    }
-    if (zones.empty()) {
+    if (zrefs.empty()) {
         log_error("CGNS 里找不到 Zone（需要带 ZoneType 的组）");
         return kCorrupt;
     }
+    const size_t nzones = zrefs.size();
 
     // ---- 逐个读并合并 ----
     std::vector<f32> raw_all;          // 拼接后的节点场原值
@@ -1052,19 +1170,20 @@ Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt) {
     std::string merged_name;
     int ok_zones = 0;
 
-    for (size_t zi = 0; zi < zones.size(); ++zi) {
+    for (size_t zi = 0; zi < nzones; ++zi) {
         CgnsMesh one;
-        const Status zs = read_cgns_zone(f, base_name, zones[zi], one, opt);
+        const Status zs = read_cgns_zone(f, zrefs[zi].base, zrefs[zi].zone, one, opt);
         if (zs != kOk) {
-            // 单个 Zone 读不了（比如结构化）就跳过，不让整个文件废掉
-            log_warn("跳过 Zone %s: %s", zones[zi].c_str(), status_name(zs));
+            // 单个 Zone 读不了就跳过，不让整个文件废掉
+            log_warn("跳过 Zone %s/%s: %s", zrefs[zi].base.c_str(), zrefs[zi].zone.c_str(),
+                     status_name(zs));
             continue;
         }
         if (one.cell_count() == 0) continue;
 
         // 单元号是全局递增的，所以只有“整个文件就一个 Zone”时 dim/origin/grid_cell
         // 才能反映单元编号排布；多 Zone 合并后这套参数不再成立（切片该退回不可用）。
-        if (zones.size() == 1) {
+        if (nzones == 1) {
             for (int a = 0; a < 3; ++a) {
                 out.dim[a] = one.dim[a];
                 out.grid_origin[a] = one.grid_origin[a];
@@ -1074,13 +1193,17 @@ Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt) {
             out.zone_type = one.zone_type;
         }
 
-        append_zone(out, one, zones.size() > 1 ? zones[zi] : std::string());
+        // 多 Zone 合并时结构化 Zone 不能保持惰性：把它转成显式单元表再拼。
+        if (nzones > 1) materialize_structured_cells(one);
+        const std::string prefix = (nzones > 1)
+            ? (zrefs[zi].base + "/" + zrefs[zi].zone) : std::string();
+        append_zone(out, one, prefix);
 
         if (one.scalar_raw.empty()) all_have_scalar = false;
         else raw_all.insert(raw_all.end(), one.scalar_raw.begin(), one.scalar_raw.end());
         if (scalar_name.empty()) scalar_name = one.node_scalar_name;
         if (!merged_name.empty()) merged_name += "+";
-        merged_name += zones[zi];
+        merged_name += (prefix.empty() ? zrefs[zi].zone : prefix);
         ++ok_zones;
     }
 
@@ -1089,7 +1212,7 @@ Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt) {
         return kUnsupported;
     }
     out.zone_name = merged_name;
-    if (zones.size() > 1) out.zone_type = "MultiZone";
+    if (nzones > 1) out.zone_type = "MultiZone";
 
     // ---- 场长度校验：多 Zone 合并后对不上的（说明有 Zone 缺这个变量）丢掉 ----
     {
@@ -1166,7 +1289,7 @@ Status pack_cgns_to_mvpack(const char* cgnsPath, const char* outPath,
     // 单元中心（CGNS 按单元节点平均算的）、节点场（直接进顶点第 4 分量）、
     // 面子所属的 BC（建 mesh_surface 子实体，可以按边界条件显隐）。
     PackExtras ex;
-    ex.cell_centers = &cm.cell_centers;
+    ex.cell_centers = cm.cell_centers.empty() ? 0 : &cm.cell_centers;
     if (!cm.node_scalar.empty()) ex.node_scalar = &cm.node_scalar;
     // v10：FlowSolution 里的全部标量都进包。cell 关联的解（真实 CFD 最常见）
     // 以前被“只取节点场”丢掉了，云图只能拿底色糊过去。
@@ -1177,10 +1300,14 @@ Status pack_cgns_to_mvpack(const char* cgnsPath, const char* outPath,
         pf.values = cm.fields[i].values;
         ex.fields.push_back(pf);
     }
-    // v10：块内单元拓扑。均匀轴对齐格靠 header 的 dim/grid_cell 隐式生成，
-    // 不必再存一份；弯曲/非结构网格必须有它才能切任意平面。
-    if (!cm.cell_offsets.empty() && !cm.cell_nodes.empty() &&
-        !(cm.uniform && cm.grid_cell > 0.0)) {
+    // v11：结构化 Zone 走索引空间惰性路径，单元表与单元中心都不进内存。
+    // 多 Zone 已在此前 materialize 成显式表，所以这里只可能是单 Zone。
+    if (cm.structured) {
+        ex.structured = true;
+        for (int a = 0; a < 3; ++a) ex.cell_dim[a] = cm.cell_dim[a];
+        ex.structured_points = &cm.points;
+    } else if (!cm.cell_offsets.empty() && !cm.cell_nodes.empty() &&
+               !(cm.uniform && cm.grid_cell > 0.0)) {
         ex.cell_offsets = &cm.cell_offsets;
         ex.cell_nodes = &cm.cell_nodes;
     }

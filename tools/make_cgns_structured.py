@@ -24,7 +24,43 @@ def main():
     ap.add_argument('--nk', type=int, default=7)
     ap.add_argument('--cell', type=float, default=0.05)
     ap.add_argument('--warp', type=float, default=0.0)
+    ap.add_argument('--2d', dest='two_d', action='store_true',
+                    help='生成 2D 结构化 Zone（VertexSize 只有 ni,nj）')
     a = ap.parse_args()
+
+    if a.two_d:
+        ni, nj = a.ni, a.nj
+        c = a.cell
+        i = np.arange(ni, dtype=np.float64)[None, :]
+        j = np.arange(nj, dtype=np.float64)[None, :].T
+        i, j = np.broadcast_arrays(i, j)
+        x = i * c
+        y = j * c
+        z = np.zeros_like(x)
+        if a.warp != 0.0:
+            w = a.warp * c
+            x = x + w * np.sin(np.pi * j / (nj - 1))
+            y = y + w * np.sin(np.pi * i / (ni - 1))
+        p = x + 2.0 * y
+        with h5py.File(a.out, 'w') as f:
+            v = f.create_group('CGNSLibraryVersion')
+            v.create_dataset(' data', data=np.array([4.1], dtype=np.float64))
+            b = f.create_group('Base')
+            b.create_dataset(' data', data=np.array([2, 2], dtype=np.int32))
+            z_ = b.create_group('Zone 1')
+            z_.create_dataset(' data', data=np.array([ni, nj], dtype=np.int32))
+            zt = z_.create_group('ZoneType')
+            zt.create_dataset(' data', data=CHARS('Structured'))
+            gc = z_.create_group('GridCoordinates')
+            for name, arr in (('CoordinateX', x), ('CoordinateY', y), ('CoordinateZ', z)):
+                g = gc.create_group(name)
+                g.create_dataset(' data', data=arr)
+            fs = z_.create_group('FlowSolution')
+            g = fs.create_group('Pressure')
+            g.create_dataset(' data', data=p)
+        print('written %s  2D VertexSize=[%d,%d] nodes=%d cells=%d'
+              % (a.out, ni, nj, ni * nj, (ni - 1) * (nj - 1)))
+        return
 
     ni, nj, nk = a.ni, a.nj, a.nk
     c = a.cell

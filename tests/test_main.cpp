@@ -584,6 +584,9 @@ static void test_cgns_structured() {
     CgnsMesh m;
     CHECK_EQ(read_cgns(path.c_str(), m, opt), (int)kOk);
     CHECK(m.zone_type == "Structured");
+    CHECK(m.structured);                     // v11：单元表不实体化
+    CHECK(m.cell_offsets.empty());
+    CHECK_EQ(m.cell_count(), 576u);          // 由 cell_dim 推出
     CHECK_EQ(m.node_count(), 819u);          // 13 * 9 * 7
     CHECK_EQ(m.cell_count(), 576u);          // 12 * 8 * 6
     CHECK_EQ(m.face_count(), 432u);          // 2*(12*8) + 2*(8*6) + 2*(12*6)
@@ -664,6 +667,63 @@ static void test_cgns_structured() {
         CHECK_EQ(c.cell_count(), 576u);
         CHECK_EQ(c.face_count(), 432u);
         CHECK(!c.uniform);
+        CHECK(c.structured);
+        CHECK(c.cell_offsets.empty());
+
+        // 弯曲结构化：拓扑记录应该是 format=1（只有节点坐标 + 索引描述），
+        // 不再带 8 节点/单元的连接表。
+        OpenFoamPackOptions po;
+        po.verbose = false;
+        const char* out = "test_struct_curv.mvpack";
+        CHECK_EQ(pack_cgns_to_mvpack(curving.c_str(), out, po), (int)kOk);
+        PackReader rd;
+        CHECK_EQ(rd.open(out), (int)kOk);
+        u32 topo = 0xFFFFFFFFu;
+        for (u32 i = 0; i < rd.block_count(); ++i) {
+            const BlockRecord* r = rd.block(i);
+            if (r && r->kind == kGeomCellTopo) topo = i;
+        }
+        CHECK(topo != 0xFFFFFFFFu);
+        if (topo != 0xFFFFFFFFu) {
+            u64 ab = 0;
+            const void* aux = rd.block_aux(topo, &ab);
+            CHECK(aux != 0 && ab >= sizeof(CellTopoAux));
+            if (aux && ab >= sizeof(CellTopoAux)) {
+                const CellTopoAux* th = (const CellTopoAux*)aux;
+                CHECK_EQ(th->format, 1u);
+                CHECK_EQ(th->off_cell_node, 0u);
+                CHECK_EQ((u64)th->sdim[0] * th->sdim[1] * th->sdim[2], 576u);
+                CHECK_EQ((u64)th->snode[0] * th->snode[1] * th->snode[2], 819u);
+                const BlockRecord* tr = rd.block(topo);
+                CHECK(tr && tr->vertex_bytes == 819ull * 6ull);
+            }
+        }
+        rd.close();
+    }
+
+    // 2D 结构化 Zone：VertexSize 只有两个分量，接成「每个方格一个伪单元」的面网格
+    const std::string flat = cgns_sample("struct_2d.cgns");
+    if (!flat.empty()) {
+        CgnsMesh m2;
+        CHECK_EQ(read_cgns(flat.c_str(), m2, opt), (int)kOk);
+        CHECK_EQ(m2.node_count(), 63u);       // 9 * 7
+        CHECK_EQ(m2.cell_count(), 48u);       // 8 * 6
+        CHECK_EQ(m2.face_count(), 48u);       // 每个方格一张边界面
+        CHECK(!m2.structured);                // 2D 走显式伪单元表
+        CHECK_EQ(m2.cell_offsets.size(), 49u);
+        if (!m2.cell_offsets.empty())
+            CHECK_EQ(m2.cell_offsets[1] - m2.cell_offsets[0], 4u);
+        CHECK_EQ(m2.bc_names.size(), 1u);
+
+        OpenFoamPackOptions po;
+        po.verbose = false;
+        const char* out = "test_struct_2d.mvpack";
+        CHECK_EQ(pack_cgns_to_mvpack(flat.c_str(), out, po), (int)kOk);
+        PackReader rd2;
+        CHECK_EQ(rd2.open(out), (int)kOk);
+        CHECK_EQ(rd2.header().cell_count, 48u);
+        CHECK_EQ(rd2.header().face_count, 48u);
+        rd2.close();
     }
 }
 
@@ -866,15 +926,23 @@ static void test_field_and_cell_topo() {
 
             const u64 end_off = (u64)th->off_cell_off + (u64)(th->ncell + 1) * 4;
             const u64 end_glob = (u64)th->off_cell_global + (u64)th->ncell * 4;
-            const u64 end_ng = (u64)th->off_node_global + (u64)th->nnode * 4;
             CHECK(end_off <= ab);
             CHECK(end_glob <= ab);
-            CHECK(end_ng <= ab);
+            // v11：只有存在节点场时才写顶点→节点表。这个用例只有单元场，
+            // 表可以缺席；缺席时查看器会自动退回顶点标量。
+            if (th->off_node_global != 0) {
+                const u64 end_ng = (u64)th->off_node_global + (u64)th->nnode * 4;
+                CHECK(end_ng <= ab);
+                const u32* ng = (const u32*)((const u8*)aux + th->off_node_global);
+                bool ng_ok = true;
+                for (u32 k = 0; k < 8; ++k)
+                    if (ng[k] > 7) ng_ok = false;
+                CHECK(ng_ok);
+            }
 
             const u32* co = (const u32*)((const u8*)aux + th->off_cell_off);
             const u32* cn = (const u32*)((const u8*)aux + th->off_cell_node);
             const u32* cg = (const u32*)((const u8*)aux + th->off_cell_global);
-            const u32* ng = (const u32*)((const u8*)aux + th->off_node_global);
             CHECK_EQ(co[0], 0);
             CHECK_EQ(co[1], 8);
             bool nodes_ok = true;
@@ -882,10 +950,6 @@ static void test_field_and_cell_topo() {
                 if (cn[k] >= th->nnode) nodes_ok = false;
             CHECK(nodes_ok);
             CHECK_EQ(cg[0], 0);
-            bool ng_ok = true;
-            for (u32 k = 0; k < 8; ++k)
-                if (ng[k] > 7) ng_ok = false;
-            CHECK(ng_ok);
         }
     }
 
@@ -917,6 +981,7 @@ static void test_field_and_cell_topo() {
 
 // ---------------------------------------------------------------------------
 int main() {
+    setvbuf(stdout, 0, _IONBF, 0);   // 崩溃时也能看到最后跑到哪一项
     std::printf("=== meshview core tests ===\n");
     test_bitset();
     test_morton();
