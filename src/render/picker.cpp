@@ -1,0 +1,297 @@
+#include "meshview/picker.h"
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace mvw {
+
+PickHitId::PickHitId() : hit(false), kind(kPickGeomNone), block(0), prim(0), depth(1.0f) {}
+
+// ---------------------------------------------------------------------------
+static const char* kPickVS =
+    "#version 330 core\n"
+    "layout(location=0) in vec3 aQ;\n"
+    "uniform mat4 uMVP;\n"
+    "uniform vec3 uOrigin;\n"
+    "uniform vec3 uExtent;\n"
+    "void main() {\n"
+    "    vec3 p = uOrigin + aQ * uExtent;\n"
+    "    gl_Position = uMVP * vec4(p, 1.0);\n"
+    "}\n";
+
+static const char* kPickFS =
+    "#version 330 core\n"
+    "uniform int uKind;\n"
+    "uniform int uBlock;\n"
+    "out vec4 oColor;\n"
+    "void main() {\n"
+    "    uint id = (uint(uKind) << 30u)\n"
+    "            | ((uint(uBlock) & 0xFFFu) << 18u)\n"
+    "            | (uint(gl_PrimitiveID) & 0x3FFFFu);\n"
+    "    oColor = vec4(float(id & 0xFFu),\n"
+    "                  float((id >> 8u) & 0xFFu),\n"
+    "                  float((id >> 16u) & 0xFFu),\n"
+    "                  float((id >> 24u) & 0xFFu)) / 255.0;\n"
+    "}\n";
+
+static gl::GLuint pick_compile(const gl::Api& gl, gl::GLenum type, const char* src) {
+    gl::GLuint s = gl.CreateShader(type);
+    gl.ShaderSource(s, 1, &src, 0);
+    gl.CompileShader(s);
+    gl::GLint ok = 0;
+    gl.GetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = { 0 };
+        gl.GetShaderInfoLog(s, sizeof(log) - 1, 0, log);
+        log_error("picker shader 编译失败: %s\n%s", log, src);
+        gl.DeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+Picker::Picker()
+    : api_ok_(false), ready_(false), in_pass_(false), cull_faces_(false),
+      fbo_(0), color_tex_(0), depth_rb_(0), width_(0), height_(0),
+      prog_(0), u_mvp_(-1), u_origin_(-1), u_extent_(-1), u_kind_(-1), u_block_(-1),
+      prev_fbo_(0) {
+    std::memset(&api_, 0, sizeof(api_));
+    err_[0] = 0;
+    prev_viewport_[0] = prev_viewport_[1] = prev_viewport_[2] = prev_viewport_[3] = 0;
+}
+
+Picker::~Picker() {}
+
+Status Picker::init(const gl::Api& api) {
+    api_ = api;
+    api_ok_ = true;
+
+    const gl::GLuint vs = pick_compile(api_, GL_VERTEX_SHADER, kPickVS);
+    const gl::GLuint fs = pick_compile(api_, GL_FRAGMENT_SHADER, kPickFS);
+    if (!vs || !fs) {
+        std::snprintf(err_, sizeof(err_), "拾取着色器编译失败");
+        return kUnsupported;
+    }
+
+    prog_ = api_.CreateProgram();
+    api_.AttachShader(prog_, vs);
+    api_.AttachShader(prog_, fs);
+    api_.LinkProgram(prog_);
+
+    gl::GLint ok = 0;
+    api_.GetProgramiv(prog_, GL_LINK_STATUS, &ok);
+    api_.DeleteShader(vs);
+    api_.DeleteShader(fs);
+    if (!ok) {
+        char log[1024] = { 0 };
+        api_.GetProgramInfoLog(prog_, sizeof(log) - 1, 0, log);
+        std::snprintf(err_, sizeof(err_), "拾取程序链接失败: %s", log);
+        return kUnsupported;
+    }
+
+    u_mvp_    = api_.GetUniformLocation(prog_, "uMVP");
+    u_origin_ = api_.GetUniformLocation(prog_, "uOrigin");
+    u_extent_ = api_.GetUniformLocation(prog_, "uExtent");
+    u_kind_   = api_.GetUniformLocation(prog_, "uKind");
+    u_block_  = api_.GetUniformLocation(prog_, "uBlock");
+
+    ready_ = true;
+    return kOk;
+}
+
+void Picker::release_target() {
+    if (!api_ok_) return;
+    if (depth_rb_) { api_.DeleteRenderbuffers(1, &depth_rb_); depth_rb_ = 0; }
+    if (color_tex_) { api_.DeleteTextures(1, &color_tex_); color_tex_ = 0; }
+    if (fbo_) { api_.DeleteFramebuffers(1, &fbo_); fbo_ = 0; }
+    width_ = height_ = 0;
+}
+
+void Picker::destroy() {
+    release_target();
+    if (api_ok_ && prog_) { api_.DeleteProgram(prog_); prog_ = 0; }
+    ready_ = false;
+}
+
+Status Picker::ensure_target(int w, int h) {
+    if (!ready_) return kNotImplemented;
+    if (w <= 0 || h <= 0) return kInvalidArg;
+    if (fbo_ && w == width_ && h == height_) return kOk;
+
+    release_target();
+    width_ = w;
+    height_ = h;
+
+    api_.GenTextures(1, &color_tex_);
+    api_.BindTexture(GL_TEXTURE_2D, color_tex_);
+    api_.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    api_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    api_.BindTexture(GL_TEXTURE_2D, 0);
+
+    api_.GenRenderbuffers(1, &depth_rb_);
+    api_.BindRenderbuffer(GL_RENDERBUFFER, depth_rb_);
+    api_.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+    api_.BindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    api_.GenFramebuffers(1, &fbo_);
+    // 注意：这里不能假定默认帧缓冲是 0，QOpenGLWidget 用的是自己的 FBO。
+    // 建完立刻恢复调用方原来的绑定。
+    gl::GLint prev = 0;
+    api_.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+    api_.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
+    api_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex_, 0);
+    api_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb_);
+    const gl::GLenum st = api_.CheckFramebufferStatus(GL_FRAMEBUFFER);
+    api_.BindFramebuffer(GL_FRAMEBUFFER, (gl::GLuint)prev);
+
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        std::snprintf(err_, sizeof(err_), "拾取帧缓冲不完整 (0x%x)", (unsigned)st);
+        release_target();
+        return kUnsupported;
+    }
+    return kOk;
+}
+
+Status Picker::begin(int w, int h, const Mat4& vp) {
+    if (!ready_) return kNotImplemented;
+    const Status st = ensure_target(w, h);
+    if (st != kOk) return st;
+
+    api_.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo_);
+    api_.GetIntegerv(GL_VIEWPORT, prev_viewport_);
+
+    api_.BindFramebuffer(GL_FRAMEBUFFER, fbo_);
+    api_.Viewport(0, 0, w, h);
+    api_.Disable(GL_DITHER);
+    api_.Disable(GL_BLEND);
+    api_.Enable(GL_DEPTH_TEST);
+    // 用 GL_LEQUAL 而不是 GL_LESS：网格线与它所在的面共面，深度完全相等。
+    // 用 LESS 的话线永远被面拒绝，ID 缓冲里就永远没有线，“线优先于面”无从谈起。
+    // 先画面、后画线，LEQUAL 让线能盖在同深度的面上，后画者胜。
+    api_.DepthFunc(GL_LEQUAL);
+    api_.DepthMask(GL_TRUE);
+    // 默认不剔除，理由同 submit；需要时由调用方用 set_cull_faces 打开
+    if (cull_faces_) api_.Enable(GL_CULL_FACE);
+    else             api_.Disable(GL_CULL_FACE);
+    api_.CullFace(GL_BACK);
+    api_.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    api_.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    api_.UseProgram(prog_);
+    api_.UniformMatrix4fv(u_mvp_, 1, GL_FALSE, vp.m);
+
+    in_pass_ = true;
+    return kOk;
+}
+
+void Picker::submit(const GeometryHandle& h, Primitive prim, int kind, u32 block) {
+    if (!ready_ || !in_pass_ || h.vao == 0) return;
+
+    api_.Uniform3f(u_origin_, h.origin.x, h.origin.y, h.origin.z);
+    api_.Uniform3f(u_extent_, h.extent.x, h.extent.y, h.extent.z);
+    api_.Uniform1i(u_kind_, kind);
+    api_.Uniform1i(u_block_, (int)(block & 0xFFFu));
+
+    gl::GLenum mode = GL_TRIANGLES;
+    if (prim == kPrimLines)  mode = GL_LINES;
+    if (prim == kPrimPoints) mode = GL_POINTS;
+
+    if (prim == kPrimPoints) {
+        api_.Disable(GL_CULL_FACE);
+        api_.PolygonOffset(0.0f, 0.0f);
+    } else if (prim == kPrimLines) {
+        api_.Disable(GL_CULL_FACE);
+        api_.Enable(GL_POLYGON_OFFSET_LINE);
+        api_.PolygonOffset(-1.0f, -2.0f);
+    } else {
+        // 与主渲染同一口径：不剔除时两个朝向的面都写 ID，才能“看得见就拾得到”
+        if (cull_faces_) api_.Enable(GL_CULL_FACE);
+        else             api_.Disable(GL_CULL_FACE);
+        api_.Enable(GL_POLYGON_OFFSET_FILL);
+        api_.PolygonOffset(1.0f, 2.0f);
+    }
+
+    api_.BindVertexArray(h.vao);
+    if (h.ibo) {
+        api_.DrawElements(mode, (gl::GLsizei)h.index_count, h.index_type, (const void*)0);
+    } else {
+        api_.DrawArrays(mode, 0, (gl::GLsizei)h.index_count);
+    }
+    api_.BindVertexArray(0);
+}
+
+void Picker::restore_state() {
+    api_.Disable(GL_POLYGON_OFFSET_FILL);
+    api_.Disable(GL_POLYGON_OFFSET_LINE);
+    api_.DepthMask(GL_TRUE);
+    api_.BindFramebuffer(GL_FRAMEBUFFER, (gl::GLuint)prev_fbo_);
+    api_.Viewport(prev_viewport_[0], prev_viewport_[1], prev_viewport_[2], prev_viewport_[3]);
+    api_.Enable(GL_DITHER);
+    in_pass_ = false;
+}
+
+bool Picker::end(int px, int py, PickHitId& out) {
+    out = PickHitId();
+    if (!ready_ || !in_pass_) return false;
+
+    if (px < 0 || py < 0 || px >= width_ || py >= height_) {
+        restore_state();
+        return false;
+    }
+
+    unsigned char rgba[4] = { 0, 0, 0, 0 };
+    float depth = 1.0f;
+    api_.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    // GL 原点在左下，窗口坐标原点在左上
+    api_.ReadPixels(px, height_ - 1 - py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    api_.ReadPixels(px, height_ - 1 - py, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    restore_state();
+
+    const u32 id = (u32)rgba[0] | ((u32)rgba[1] << 8) | ((u32)rgba[2] << 16) | ((u32)rgba[3] << 24);
+    if (id == 0) return false;
+
+    out.hit = true;
+    out.kind = (int)((id >> 30) & 0x3u);
+    out.block = (id >> 18) & 0xFFFu;
+    out.prim = id & 0x3FFFFu;
+    out.depth = depth;
+    return out.kind != 0;
+}
+
+bool Picker::read_region(int x, int y, int w, int h, std::vector<u32>& ids) {
+    ids.clear();
+    if (!ready_ || !in_pass_) return false;
+
+    // 裁到帧缓冲内（窗口坐标原点在左上，GL 在左下，读到的时候再翻）
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > width_)  w = width_ - x;
+    if (y + h > height_) h = height_ - y;
+    if (w <= 0 || h <= 0) { restore_state(); return false; }
+
+    std::vector<unsigned char> buf;
+    try {
+        buf.assign((size_t)w * (size_t)h * 4, 0);
+    } catch (...) {
+        restore_state();
+        return false;
+    }
+    api_.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    api_.ReadPixels(x, height_ - y - h, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+    restore_state();
+
+    ids.reserve((size_t)w * (size_t)h);
+    for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+        const u32 id = (u32)buf[i] | ((u32)buf[i + 1] << 8)
+                     | ((u32)buf[i + 2] << 16) | ((u32)buf[i + 3] << 24);
+        if (id != 0) ids.push_back(id);
+    }
+    return true;
+}
+
+} // namespace mvw

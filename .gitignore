@@ -1,0 +1,38 @@
+# ---- 构建产物 ----
+build/
+build_*/
+_qt51212_verify/
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.exp
+
+# ---- 大网格数据（用 preprocess 现生成，不进仓库）----
+*.mvpack
+cgns_data/web/
+of_test/*/constant/polyMesh/*.bin
+
+# ---- Python 虚拟环境 ----
+.venv*/
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 日志与临时文件 ----
+*.log
+build/run_err*.txt
+build/mem_err*.txt
+build/err*.txt
+
+# ---- VS / 编辑器 ----
+.vs/
+*.user
+*.suo
+CMakeSettings.json
+.cache/
+
+# ---- 临时文本 ----
+新建 文本文档.txt

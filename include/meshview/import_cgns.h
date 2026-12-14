@@ -1,0 +1,93 @@
+// 契约头文件：CGNS 读取（HDF5 容器）
+//
+// 覆盖两种 Zone：
+//   非结构（Unstructured）：体单元段（HEXA_8 / TETRA_4 / PYRA_5 / PENTA_6 …
+//     + 多面体的 NGON_n/NFACE_n）+ 面单元边界段。
+//   结构（Structured）：VertexSize 三元组 → 展开成 i 最快的索引空间，
+//     单元数 = VertexSize - 1，边界面按六个侧面生成。与非结构 Zone 走同一条
+//     合并/打包通路，所以一个算例里两种 Zone 可以同时显示。
+//
+// CGNS 不存内部面，只有单元→节点。边界面的几何在文件里通常以独立的
+// Element 段给出（ElementType 是 TRI_3 / QUAD_4），但 owner 要自己反查：
+// 枚举每个单元的所有面建一张表，边界段里的面去表里查所属单元。
+// 多面体（NGON_n + NFACE_n）例外：面表本身就是文件给的，owner 从 NFACE 的
+// 面号引用直接推出来，不用反查。
+#pragma once
+
+#include "types.h"
+#include "import_openfoam.h"   // 复用 FaceMesh / OpenFoamPackOptions
+
+#include <string>
+#include <vector>
+
+namespace mvw {
+
+// CGNS 的 ElementType（只列用得到的）
+enum CgnsElementType {
+    kCgTri3   = 5,
+    kCgQuad4  = 7,
+    kCgTetra4 = 10,
+    kCgPyra5  = 12,
+    kCgPenta6 = 14,
+    kCgHexa8  = 17,
+    kCgHexa20 = 18,
+    kCgMixed  = 20,
+    kCgPyra13 = 21,
+    kCgNgon   = 22,   // 多面体的“面”：逐面节点表，节点数不固定
+    kCgNface  = 23    // 多面体的“单元”：逐单元的面号表
+};
+
+struct CgnsMesh {
+    std::string zone_name;
+    std::string zone_type;          // "Unstructured" / "Structured"
+
+    std::vector<f64> points;        // 3 * node_count
+    std::vector<u32> cell_offsets;  // cell_count + 1
+    std::vector<u32> cell_nodes;    // 展平的单元节点索引
+    std::vector<f64> cell_centers;  // 3 * cell_count
+
+    // 边界面（文件里给的 Element 段或结构化 Zone 的六个侧面）
+    std::vector<u32> face_offsets;  // face_count + 1
+    std::vector<u32> face_verts;
+    std::vector<u32> face_owner;    // 所属单元号，0xFFFFFFFF 表示没查到
+    std::vector<u32> face_bc;       // 每个边界面属于哪个 BC 段（与 face 对齐）
+    std::vector<std::string> bc_names;   // BC 段名（取 Element 段的名字）
+
+    // 节点标量（取自 FlowSolution），已归一化到 0..1；空表示没有
+    std::string node_scalar_name;
+    std::vector<f32> node_scalar;   // 归一化，写进顶点
+    std::vector<f32> scalar_raw;    // 原值，写入 FieldRecord（色标用）
+    f64 scalar_min, scalar_max;
+
+    // 结构化 Zone 的单元排布（= VertexSize - 1，i 最快）。dim 全 0 表示
+    // 非结构，或已经和其它 Zone 合并（合并后这套参数就不再成立）。
+    // uniform = true 表示坐标正好是轴对齐均匀格，header 的
+    // dim/origin/grid_cell 可以直接用来生成切片几何；弯曲网格只填 dim。
+    u32  dim[3];
+    f64  grid_origin[3];
+    f64  grid_cell;
+    bool uniform;
+
+    u64 node_count() const { return points.size() / 3; }
+    u64 cell_count() const { return cell_offsets.empty() ? 0 : cell_offsets.size() - 1; }
+    u64 face_count() const { return face_offsets.empty() ? 0 : face_offsets.size() - 1; }
+    void clear();
+};
+
+struct CgnsReadOptions {
+    bool verbose;
+    // 文件里没有边界面段时，靠单元面计数推导（出现一次即边界）
+    bool derive_boundary;
+    CgnsReadOptions();
+};
+
+Status read_cgns(const char* file, CgnsMesh& out, const CgnsReadOptions& opt);
+
+// polyMesh / CGNS 共用：把 CGNS 的结果转成打包器认识的面表
+Status cgns_to_face_mesh(const CgnsMesh& in, OpenFoamMesh& out);
+
+// 一步到位：CGNS → .mvpack
+Status pack_cgns_to_mvpack(const char* cgnsPath, const char* outPath,
+                           const OpenFoamPackOptions& opt);
+
+} // namespace mvw

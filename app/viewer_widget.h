@@ -1,0 +1,334 @@
+// Qt 5.12 宿主：网格浏览器 + 显示控制 + 对象拾取
+//
+// 对照需求文档：
+//   §一 显示需求  1-21 条：本文件负责 2/3/4/5/6/7/12/14/15/18/19/20 的落地
+//   §二 选择需求  1-9 条：本文件负责 1/2/3/5/7/8/9（几何级精确拾取留到下一轮）
+#pragma once
+
+#include <QOpenGLWidget>
+#include <QOpenGLContext>
+#include <QPoint>
+#include <QRect>
+#include <QString>
+#include <QSet>
+#include <QTimer>
+#include <vector>
+
+#include "meshview/render_device.h"
+#include "meshview/pack_io.h"
+#include "meshview/scheduler.h"
+#include "meshview/picker.h"
+#include "meshview/selection.h"
+
+// 可拾取对象类别（需求 §二 1、2：可单独启动，也可同时启动）
+enum PickClass {
+    kPickBlock     = 1 << 0,   // 网格块
+    kPickEdge      = 1 << 1,   // 网格线
+    kPickFace      = 1 << 2,   // 网格面
+    kPickPoint     = 1 << 3,   // 网格点
+    kPickCell      = 1 << 4,   // 网格内的小单元
+    kPickCellEdge  = 1 << 5,   // 小单元的边
+    kPickCellPoint = 1 << 6    // 小单元的点
+};
+
+// 面显示模式（需求 §一 4）
+enum FaceMode {
+    kFaceLit        = 0,   // 光照
+    kFaceFlat       = 1,   // 非光照
+    kFaceWire       = 2,   // 线框
+    kFaceSolidWire  = 3    // 实体线框
+};
+
+struct DisplayOptions {
+    bool  show_faces;
+    bool  show_edges;
+    bool  show_points;
+    bool  show_blocks;      // 块边界框
+    int   face_mode;        // FaceMode
+    int   point_shape;      // mvw::PointShape
+    float point_size;
+    float face_alpha;       // 1 = 实体状态，<1 = 透明状态（需求 §一 15）
+    int   grad_face;        // 面渐变轴，mvw::GradientAxis
+    int   grad_edge;        // 线渐变轴
+    bool  show_axes;        // 屏幕坐标系（需求 §一 12）
+    bool  color_by_entity;  // 按实体自动配色（需求 §一 20）
+    bool  colormap;         // 云图：按顶点场值上色（需求 §一 17）
+    bool  show_poles;       // 极性点：短边端点用小圆圈标出（需求 §一 13）
+    bool  show_normals;     // 面法向量（需求 §一 19，缩放后长度不变）
+    // 云图值域过滤（需求 §二 6）：只突出 [filter_lo, filter_hi] 区间
+    bool  filter_on;
+    float filter_lo;
+    float filter_hi;
+    int   pick_mask;        // PickClass 位掩码
+
+    DisplayOptions();
+};
+
+struct PickResult {
+    bool  hit;
+    int   kind;          // PickClass 的一位
+    mvw::u32 entity_id;  // 实体 id
+    mvw::u32 block_id;   // 块 id（kind 为 kPickBlock 时有效）
+    mvw::u32 prim;       // 块内图元号（面=三角形，线=线段，点=顶点）
+    mvw::u32 cell_id;    // 命中面所属的单元全局号（需要包里有 quad->cell 表）
+    mvw::u32 face_nv;    // 命中面的原始顶点数（3=三角形 4=四边形 0=未知）
+    mvw::f64 t;          // 射线参数
+    mvw::f64 point[3];   // 命中点世界坐标
+
+    PickResult();
+};
+
+class ViewerWidget : public QOpenGLWidget {
+    Q_OBJECT
+
+public:
+    explicit ViewerWidget(QWidget* parent = 0);
+    ~ViewerWidget();
+
+    bool load_pack(const QString& path, QString* error);
+
+    // ---- 显示 ----
+    const DisplayOptions& options() const { return opt_; }
+    void set_options(const DisplayOptions& o);
+    void set_show_edges(bool on);
+    void set_show_points(bool on);
+    void set_show_faces(bool on);
+    void set_show_blocks(bool on);
+
+    // ---- 实体树 ----
+    unsigned entity_count() const;
+    const mvw::EntityRecord* entity(unsigned i) const;
+    void     set_entity_visible(mvw::u32 id, bool on);
+    bool     entity_visible(mvw::u32 id) const;
+    // 体网格内部面（实体名 "interior"）的显隐。默认关：全展开就是亿级图元。
+    void     set_show_interior(bool on);
+
+    // ---- 拾取与选择（需求 §二） ----
+    void set_pick_mask(int mask);
+    bool pick_at(int px, int py, PickResult* out);       // 屏幕坐标拾取
+    int  box_select(int x0, int y0, int x1, int y1);     // 框选，返回命中数
+    void select_all();
+    void clear_selection();
+    // 按实体 id 选中/取消（命令行与脚本验证用，也供面板调用）
+    void select_entity(mvw::u32 id, bool on);
+    // 缩放到指定实体（树右键菜单）：把相机搬到它的包围盒，并选中高亮
+    void zoom_to_entity(mvw::u32 id);
+    // 每个实体的图元统计（树里显示），一次遍历包内记录
+    void entity_summaries(std::vector<QString>& out) const;
+    // 选中一个表面单元，高亮它的 12 条边（命令行与面板都可用）
+    void set_link_cell(mvw::u32 cell);
+    const QSet<unsigned>& selection() const { return selected_; }
+
+    // ---- 视图 ----
+    void reset_view();                       // 全景复位
+    // 标准视角（相机放在指定轴的某一侧看回来）：
+    // 0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z 6=等轴测
+    void set_standard_view(int v);
+    void zoom_to_selection();                // 缩放到选中对象
+    void set_pivot(double x, double y, double z);  // 旋转中心定位（需求 §一 12）
+    // 把坐标原点搬到屏幕像素命中的位置（Alt + 左键单击）；返回是否命中
+    bool pivot_at_screen(int px, int py);
+    void get_scene_center(double* xyz) const;      // 场景包围盒中心
+    void get_pivot(double* xyz) const;
+    void get_selected_center(double* xyz) const;
+    void set_camera_distance_scale(float s);   // 验收截图用：调相机远近
+    void render_once();                        // 同步渲染一帧并等 GPU 完成（基准测试用）
+
+    // 状态文本（供状态栏）
+    QString hover_text() const { return hover_text_; }
+    QString scene_text() const;
+    // 切片（只对结构化网格有效）
+    bool slice_available() const;
+    void set_slice(int axis, float pos01, bool on);
+    void set_show_poles(bool on);
+    void set_show_normals(bool on);
+    // 需求 §二 6：把云图值域范围内的单元选成集合，返回个数
+    int  select_cells_in_filter();
+    // 任意方向切片：平面 n·p = d（世界坐标，n 不必归一化）
+    void set_slice_plane(float nx, float ny, float nz, float d, bool on);
+    void clear_cell_selection();
+    mvw::u64 cell_selection_count() const { return cell_sel_.count(); }
+    int  slice_axis() const { return slice_axis_; }
+    float slice_pos() const { return slice_pos_; }
+    bool slice_enabled() const { return slice_on_; }
+    float   fps() const { return fps_; }
+    float   last_frame_ms() const { return last_frame_ms_; }
+    const char* gl_renderer() const { return dev_.gl_renderer(); }
+    const mvw::SchedulerStats& last_stats() const { return last_stats_; }
+
+signals:
+    void hover_changed(const QString& text);
+    void selection_changed(int count);
+    void scene_loaded();
+    // 坐标原点（旋转中心）变了：面板要把三个输入框刷成新值
+    void pivot_changed(double x, double y, double z);
+
+protected:
+    void initializeGL() override;
+    void resizeGL(int w, int h) override;
+    void paintGL() override;
+    void paintEvent(QPaintEvent* e) override;
+
+    void mousePressEvent(QMouseEvent* e) override;
+    void mouseMoveEvent(QMouseEvent* e) override;
+    void mouseReleaseEvent(QMouseEvent* e) override;
+    void mouseDoubleClickEvent(QMouseEvent* e) override;
+    void wheelEvent(QWheelEvent* e) override;
+    void keyPressEvent(QKeyEvent* e) override;
+
+private:
+    struct GeomSet;      // 定义在成员区，这里先声明一下
+
+    bool build_scene();
+    void build_block_boxes();
+    void build_axes();
+    void draw_frame(const mvw::Mat4& vp);
+    bool project_to_screen(const double p[3], const mvw::Mat4& vp,
+                           int vw, int vh, float* sx, float* sy, float* depth) const;
+    // 屏幕点 → 世界射线（与 pick_box 同一套约定，逻辑像素坐标）
+    void camera_ray(int px, int py, double eye[3], double dir[3]) const;
+    void update_hover(int px, int py);
+    mvw::Mat4 current_vp();        // 同时记下 near/far，拾取要用它把深度换成长度
+    void scan_field_range();       // 扫一遍场数据取 min/max，色标刻度要用
+
+    // GPU 拾取：把当前可见几何渲染成 ID 缓冲，读回鼠标处那个像素。
+    // 只渲染「拾取类别里勾选且当前可见」的对象，所以只勾线时拾取自然穿透到线。
+    bool pick_gpu(int px, int py, PickResult* out);
+    // 纯包围盒射线拾取（块级与实体级，便宜且不依赖像素）
+    bool pick_box(int px, int py, PickResult* out);
+    // 旧包围盒框选，像素级没命中时兼底（块没有像素）
+    int  box_select_box(int x0, int y0, int x1, int y1);
+    // 抽稀级别（绘制与拾取必须用同一级，否则拾到的不是屏幕上画的那批图元）
+    int  compute_edge_lod() const;
+    // 把一条几何交给拾取器，按当前显示状态与拾取掩码过滤
+    // pass 0 只画面，pass 1 只画线/点（与主渲染同序，避开共面互抢）
+    void submit_for_pick(mvw::u32 b, const GeomSet& g, int face_lod, int edge_lod, int pass);
+    void rebuild_slice();          // 按当前轴向与位置重建切片几何（需 GL 上下文当前）
+    void rebuild_slice_any();      // 任意方向：平面与每个六面体单元求交
+    void build_poles();            // 扫一遍边索引，找出短边端点，做成极性点几何
+    void print_memory_report() const;   // 按项拆开统计包内内存（需求 §四）
+    // 面拓扑：给定记录下标，取出头与三张表（指向映射区，不拷贝）
+    bool face_topology(mvw::u32 rec, const mvw::TopoAux** th,
+                       const mvw::u16** face_edge, const mvw::u16** edge_node,
+                       const mvw::u16** edge_face) const;
+    void print_topology_report() const;  // 加载时打一行拓扑统计，证明表可用
+    // 选择联动：选中的面用拓扑表把它的边取出来画线，选中边则标出两端点。
+    // 没有这张表就只能画整块包围盒，看不出选的是哪个面。
+    void rebuild_link_geometry();
+    bool cell_corners(mvw::u32 cell, mvw::u32 out8[8]) const;
+    // 渲一遍 ID 缓冲（与拾取共用）。调用方随后用 end / read_region 收尾。
+    // px/py 非负时先做射线-块筛选：只画光标射线能穿过的块。
+    // 1 亿三角形全画一遍要 22 ms，射线通常只穿过 2~4 块，能降到 1~2 ms。
+    bool begin_id_pass(int px = -1, int py = -1);
+    void rebuild_normals();        // 按当前相机距离重建法向量线段（长度屏幕恒定）
+
+    mvw::RenderDevice    dev_;
+    mvw::PackReader      pack_;
+    mvw::BlockScheduler  sched_;
+
+    // 每块一套几何。面按 BC 分组：非结构网格一个块可能有好几个 patch，
+    // 每个 patch 一条面记录，实体树里才能按边界条件分显隐。
+    struct FaceGroup {
+        mvw::u32 ent;                 // 这组面挂的实体（BC）
+        mvw::GeometryHandle h[3];     // lod 0/1/2
+        FaceGroup() : ent(0xFFFFFFFFu) {}
+    };
+    struct GeomSet {
+        std::vector<FaceGroup> faces;
+        mvw::GeometryHandle edge[5];
+        mvw::GeometryHandle point;
+        mvw::u32 ent_face;   // 只有一组时用它（兼容旧包）
+        mvw::u32 ent_edge;
+        mvw::u32 ent_point;
+    };
+    // 找（或新建）某实体对应的面组
+    FaceGroup* face_group(GeomSet& g, mvw::u32 ent);
+    // 该块的 face lod 级有没有几何
+    bool face_lod_available(mvw::u32 b, int lod) const;
+    std::vector<GeomSet>  geoms_;         // 下标 = 块号
+    std::vector<float>    block_radius_;  // 块的包围球半径，线抽稀要用
+    std::vector<int>      quads_;         // 每块的边界四边形数（估网格密度）
+    std::vector<mvw::u32> block_entity_;  // 块 -> 实体 id
+    std::vector<mvw::u8>  entity_visible_;
+    std::vector<mvw::BBox3d> block_box_;  // 块包围盒（拾取用）
+    // v5：每块的 quad->cell 表（直接指向 mmap，不拷贝）
+    std::vector<const mvw::u32*> block_quad_cell_;
+    std::vector<mvw::u32>        block_quad_cell_count_;
+    bool edge_geom_missing_;              // 包里没有边记录时退化
+    // 面是否做背面剔除。默认关：CFD 边界面的绕序来自求解器与 CGNS 文件，
+    // 不保证统一朝外（实测 OpenFOAM 导出的整块外壳朝内，CGNS 混合块有 4% 反绕）。
+    // 开着剔除时，视角一转就整块消失，这正是“翻转后对象不显示”的直接原因。
+    bool cull_faces_;
+
+    // 块边界框（一个几何装所有块，按块用统一 buffer 不现实，逐块一份）
+    std::vector<mvw::GeometryHandle> block_box_geom_;
+    // 屏幕坐标系三轴
+    mvw::GeometryHandle axis_geom_[3];
+
+    DisplayOptions opt_;
+    bool show_edges_;
+    bool show_points_;
+
+    // 相机（轨道式，绕 pivot 旋转，pivot 可任意定位）
+    float yaw_;
+    float pitch_;
+    float dist_;
+    float target_[3];
+    QPoint last_pos_;
+    QPoint press_pos_;
+    QPoint box_cur_;
+    bool   dragging_;
+    bool   box_selecting_;
+    bool   box_visible_;
+    bool   loaded_;
+    bool   show_interior_;   // 内部面是否默认展开
+
+    // 拾取
+    PickResult hover_;
+    QSet<unsigned> selected_;
+    QString   hover_text_;
+
+    bool   gl_ok_;
+    QString last_error_;
+    float  fps_;
+    float  last_frame_ms_;
+    mvw::SchedulerStats last_stats_;
+    mvw::Picker picker_;
+    std::vector<mvw::LodRequest> last_reqs_;   // 上一帧的调度结果，拾取按它走
+    int    last_edge_lod_;
+    float  znear_, zfar_;                      // 当前近远平面，深度反算用
+    QTimer hover_timer_;                        // 悬停拾取节流
+    QPoint hover_pending_;
+    // 云图色标：场值范围在加载时扫一遍
+    float  field_min_, field_max_;
+    bool   field_valid_;
+    QString field_name_;
+    // 切片
+    bool   slice_on_;
+    int    slice_axis_;      // 0=x 1=y 2=z
+    float  slice_pos_;       // 0..1
+    mvw::GeometryHandle slice_geom_;
+    // 切片上“被选中的单元”单独一份几何，用高亮色盖在上面
+    mvw::GeometryHandle slice_sel_geom_;
+    mvw::BitSet        cell_sel_;      // 单元选择集（1 亿单元 = 12.5 MB）
+    // 任意方向切片
+    bool   slice_any_;
+    float  plane_n_[3];
+    float  plane_d_;
+    // 切片的三维网格参数，拾取时靠它把面序号反推成单元号
+    mvw::u32 slice_n1_, slice_n2_, slice_layer_;
+    // 拾取时把 BC 编号编进块号字段（块号 * 16 + BC），供 BC 分组定位
+    bool   pick_bc_encode_;
+    // 极性点（需求 §一 13）：长度小于阈值的边的端点
+    mvw::GeometryHandle pole_geom_;
+    mvw::u32 pole_count_;
+    mvw::GeometryHandle link_geom_;   // 选择联动：选中面的边
+    bool   link_dirty_;
+    mvw::u32 link_cell_;              // 选中的表面单元号，0xFFFFFFFF 表示没选
+    // 面法向量（需求 §一 19）：相机距离变了就重建，长度取下 dist 的比例
+    mvw::GeometryHandle normal_geom_;
+    float  normals_dist_;
+    mvw::u32 normal_count_;
+    double last_t_;
+    mvw::BBox3d scene_box_;
+};
