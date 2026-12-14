@@ -18,12 +18,24 @@
 #include "meshview/quality.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <new>
 
 namespace mvw {
 
 CellQualityFlags::CellQualityFlags()
     : volume(true), aspect(true), skew(true), jacobian(true) {}
+
+u32 quality_max_cells() {
+    const char* e = std::getenv("MVW_QUALITY_MAX_CELLS");
+    if (!e || !e[0]) return kQualityMaxCells;
+    char* end = 0;
+    const unsigned long long v = std::strtoull(e, &end, 10);
+    if (end == e || (end && *end != '\0') || v == 0) return kQualityMaxCells;
+    if (v > 0xFFFFFFFFull) return 0xFFFFFFFFu;
+    return (u32)v;
+}
 
 namespace {
 
@@ -242,6 +254,56 @@ f64 hexa_jacobian(const f64* p) {
     return first ? 0.0 : mn;
 }
 
+// 单个单元的四项指标。p 是 8*3 的角点坐标（CGNS 局部顺序，前 npe 个有效）。
+// 显式单元表与结构化索引空间两条路径都走这里，保证公式只有一份、数值一致。
+// 返回 false 表示 npe 不受支持（四项保持 0）。
+struct CellMetrics {
+    f64 volume;
+    f64 aspect;
+    f64 skew;
+    f64 jacobian;
+};
+
+bool cell_metrics(const f64* p, u32 npe, const CellQualityFlags& flags,
+                  CellMetrics& m) {
+    m.volume = 0.0;
+    m.aspect = 0.0;
+    m.skew = 0.0;
+    m.jacobian = 0.0;
+
+    const FaceDef* faces = 0;
+    u32 nface = 0;
+    switch (npe) {
+        case 4: faces = kTetra4Faces; nface = 4; break;
+        case 5: faces = kPyra5Faces;  nface = 5; break;
+        case 6: faces = kPenta6Faces; nface = 5; break;
+        case 8: faces = kHexa8Faces;  nface = 6; break;
+        default: return false;    // 其它节点数：四项都保持 0
+    }
+
+    const f64 vol = (flags.volume || flags.aspect)
+                    ? cell_volume(p, faces, nface, npe) : 0.0;
+    if (flags.volume) m.volume = vol;
+
+    if (flags.aspect) {
+        // 体积为 0 说明这组节点共面（2D Zone 的四边形伪单元就是这个形态，
+        // 4 个节点在 CSR 里和四面体长得一模一样）。平面单元的「棱长」里
+        // 还混着一条对角线，算出来的长宽比没有物理意义，直接给 0。
+        f64 a = 0.0;
+        if (vol > 0.0) {
+            if (npe == 8)      a = hexa_aspect(p);
+            else if (npe == 4) a = edge_aspect(p, kTetra4Edges, 6);
+            else if (npe == 5) a = edge_aspect(p, kPyra5Edges, 8);
+            else               a = edge_aspect(p, kPenta6Edges, 9);
+        }
+        m.aspect = a;
+    }
+    // 畸变与雅可比只对六面体有定义，其它类型写 0
+    if (flags.skew)     m.skew     = (npe == 8) ? hexa_skew(p) : 0.0;
+    if (flags.jacobian) m.jacobian = (npe == 8) ? hexa_jacobian(p) : 0.0;
+    return true;
+}
+
 } // namespace
 
 Status compute_cell_quality(const std::vector<u32>& cell_offsets,
@@ -274,16 +336,8 @@ Status compute_cell_quality(const std::vector<u32>& cell_offsets,
         const u32 b = cell_offsets[c];
         const u32 e = cell_offsets[c + 1];
         const u32 npe = e - b;
-
-        const FaceDef* faces = 0;
-        u32 nface = 0;
-        switch (npe) {
-            case 4: faces = kTetra4Faces; nface = 4; break;
-            case 5: faces = kPyra5Faces;  nface = 5; break;
-            case 6: faces = kPenta6Faces; nface = 5; break;
-            case 8: faces = kHexa8Faces;  nface = 6; break;
-            default: continue;    // 其它节点数：四项都保持 0
-        }
+        // 只认 4/5/6/8 节点类型：其它类型四项都保持 0，也不去碰节点号
+        if (npe != 4 && npe != 5 && npe != 6 && npe != 8) continue;
 
         f64 p[8 * 3];
         bool ok = true;
@@ -296,26 +350,74 @@ Status compute_cell_quality(const std::vector<u32>& cell_offsets,
         }
         if (!ok) return kCorrupt;
 
-        const f64 vol = (flags.volume || flags.aspect)
-                        ? cell_volume(p, faces, nface, npe) : 0.0;
-        if (flags.volume) out.volume[c] = (f32)vol;
+        CellMetrics m;
+        if (!cell_metrics(p, npe, flags, m)) continue;
+        if (flags.volume)   out.volume[c]   = (f32)m.volume;
+        if (flags.aspect)   out.aspect[c]   = (f32)m.aspect;
+        if (flags.skew)     out.skew[c]     = (f32)m.skew;
+        if (flags.jacobian) out.jacobian[c] = (f32)m.jacobian;
+    }
+    return kOk;
+}
 
-        if (flags.aspect) {
-            // 体积为 0 说明这组节点共面（2D Zone 的四边形伪单元就是这个形态，
-            // 4 个节点在 CSR 里和四面体长得一模一样）。平面单元的「棱长」里
-            // 还混着一条对角线，算出来的长宽比没有物理意义，直接给 0。
-            f64 a = 0.0;
-            if (vol > 0.0) {
-                if (npe == 8)      a = hexa_aspect(p);
-                else if (npe == 4) a = edge_aspect(p, kTetra4Edges, 6);
-                else if (npe == 5) a = edge_aspect(p, kPyra5Edges, 8);
-                else               a = edge_aspect(p, kPenta6Edges, 9);
+Status compute_structured_quality(u32 nx, u32 ny, u32 nz,
+                                  const f64* points, u32 stride,
+                                  const CellQualityFlags& flags,
+                                  CellQuality& out) {
+    // 节点维是单元数 + 1，先挡掉 u32 上限（否则 ni/nj 会回绕）
+    if (nx == 0xFFFFFFFFu || ny == 0xFFFFFFFFu || nz == 0xFFFFFFFFu) return kInvalidArg;
+
+    const u64 max64 = std::numeric_limits<u64>::max();
+    const u32 dims[3] = { nx, ny, nz };
+    u64 ncell64 = 1;
+    for (int a = 0; a < 3; ++a) {
+        if (dims[a] == 0) { ncell64 = 0; break; }
+        if (ncell64 > max64 / dims[a]) return kInvalidArg;
+        ncell64 *= dims[a];
+    }
+    if (ncell64 > (u64)std::numeric_limits<size_t>::max()) return kInvalidArg;
+    if (ncell64 > 0 && (!points || stride < 3)) return kInvalidArg;
+
+    const size_t ncell = (size_t)ncell64;
+    try {
+        if (flags.volume)   out.volume.assign(ncell, 0.0f);   else out.volume.clear();
+        if (flags.aspect)   out.aspect.assign(ncell, 0.0f);   else out.aspect.clear();
+        if (flags.skew)     out.skew.assign(ncell, 0.0f);     else out.skew.clear();
+        if (flags.jacobian) out.jacobian.assign(ncell, 0.0f); else out.jacobian.clear();
+    } catch (const std::bad_alloc&) {
+        return kOutOfMemory;
+    }
+    if (ncell == 0) return kOk;
+
+    const u64 ni = (u64)nx + 1;
+    const u64 nj = (u64)ny + 1;
+    for (u32 k = 0; k < nz; ++k) {
+        for (u32 j = 0; j < ny; ++j) {
+            for (u32 i = 0; i < nx; ++i) {
+                const size_t c = ((size_t)k * ny + j) * nx + i;
+                const u64 l0 = ((u64)k * nj + j) * ni + i;
+                // 与 app/viewer_widget.cpp 的结构化分支完全一致（那里 nx/ny 是节点数）
+                const u64 li[8] = {
+                    l0, l0 + 1, l0 + 1 + ni, l0 + ni,
+                    l0 + ni * nj, l0 + 1 + ni * nj,
+                    l0 + 1 + ni + ni * nj, l0 + ni + ni * nj
+                };
+                f64 p[8 * 3];
+                for (u32 q = 0; q < 8; ++q) {
+                    const f64* src = points + (size_t)li[q] * stride;
+                    p[(size_t)q * 3 + 0] = src[0];
+                    p[(size_t)q * 3 + 1] = src[1];
+                    p[(size_t)q * 3 + 2] = src[2];
+                }
+
+                CellMetrics m;
+                if (!cell_metrics(p, 8, flags, m)) continue;
+                if (flags.volume)   out.volume[c]   = (f32)m.volume;
+                if (flags.aspect)   out.aspect[c]   = (f32)m.aspect;
+                if (flags.skew)     out.skew[c]     = (f32)m.skew;
+                if (flags.jacobian) out.jacobian[c] = (f32)m.jacobian;
             }
-            out.aspect[c] = (f32)a;
         }
-        // 畸变与雅可比只对六面体有定义，其它类型写 0
-        if (flags.skew)     out.skew[c]     = (f32)(npe == 8 ? hexa_skew(p) : 0.0);
-        if (flags.jacobian) out.jacobian[c] = (f32)(npe == 8 ? hexa_jacobian(p) : 0.0);
     }
     return kOk;
 }

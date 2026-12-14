@@ -12,6 +12,13 @@ namespace mvw {
 
 CgnsReadOptions::CgnsReadOptions() : verbose(true), derive_boundary(true) {}
 
+// CGNS 连接是 1 基，合法范围 1..npt；0、负数和越界统一落到 0。
+// 这里曾写成 (u64)v >= npt，把合法的最后一个节点 npt 错杀成 0，
+// 连带 v == 0 时 v-1 下溢。非 static：单测直接覆盖边界值。
+u32 cgns_node_index(i64 v, u64 npt) {
+    return (v >= 1 && (u64)v <= npt) ? (u32)(v - 1) : 0u;
+}
+
 void CgnsMesh::clear() {
     zone_name.clear();
     zone_type.clear();
@@ -657,7 +664,7 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
                 for (u64 e = 0; e < count; ++e) {
                     for (i64 k = soff[(size_t)e]; k < soff[(size_t)e + 1]; ++k) {
                         const i64 v = conn[(size_t)k];
-                        ps.verts.push_back((v >= 1 && (u64)v <= npt) ? (u32)(v - 1) : 0);
+                        ps.verts.push_back(cgns_node_index(v, npt));
                     }
                     ps.off.push_back((u32)ps.verts.size());
                 }
@@ -698,9 +705,8 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
         s.name = zkids[i];
         s.conn.resize(conn.size());
         for (size_t k = 0; k < conn.size(); ++k) {
-            const i64 v = conn[k];
-            if (v < 0 || (u64)v >= npt) { s.conn[k] = 0; }
-            else s.conn[k] = (u32)(v - 1);      // CGNS 是 1 基
+            // CGNS 是 1 基，合法范围 1..npt（含最后一个节点）
+            s.conn[k] = cgns_node_index(conn[k], npt);
         }
 
         if (is_volume((int)s.etype, npe)) vol_secs.push_back(s);

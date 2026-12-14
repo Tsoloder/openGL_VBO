@@ -14,6 +14,8 @@
 #include <QTreeWidgetItemIterator>
 #include <QTimer>
 #include <QAction>
+#include <QColorDialog>
+#include <QInputDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -79,7 +81,7 @@ static void add_step(std::vector<ShotStep>& v, const char* name, int face_mode,
 }
 
 static void run_shot_mode(ViewerWidget* view, const QString& dir, int stdView,
-                          const double* pivot) {
+                          const double* pivot, bool zoomCells) {
     QDir().mkpath(dir);
 
     std::vector<ShotStep> steps;
@@ -133,7 +135,7 @@ static void run_shot_mode(ViewerWidget* view, const QString& dir, int stdView,
 
     // runner 必须在堆上：run_shot_mode 会在 app.exec() 之前返回，栈上对象不能用。
     std::function<void(size_t)>* runner = new std::function<void(size_t)>();
-    *runner = [view, dir, steps, runner, stdView, pivot](size_t i) {
+    *runner = [view, dir, steps, runner, stdView, pivot, zoomCells](size_t i) {
         if (i >= steps.size()) {
             view->print_pool_report();
             qApp->quit();
@@ -157,6 +159,9 @@ static void run_shot_mode(ViewerWidget* view, const QString& dir, int stdView,
         // 命令行指定了标准视角 / 坐标原点时，每步都要重新应用
         if (stdView >= 0) view->set_standard_view(stdView);
         if (pivot) view->set_pivot(pivot[0], pivot[1], pivot[2]);
+        // reset_view 会把相机拉回全景：单元缩放要在每步复位之后重新应用，
+        // 否则 --zoom-cells 的截图又被打回全景。
+        if (zoomCells) view->zoom_to_selected_cells();
         if (steps[i].dist_scale != 1.0f) view->set_camera_distance_scale(steps[i].dist_scale);
         view->update();
         // 先同步渲染一次：第一帧的调度结果还没填，抽稀级别会算错，
@@ -365,6 +370,12 @@ static void run_pick_test(ViewerWidget* view) {
             }
             view->set_slice(2, 0.5f, false);
         }
+
+        // 需求 §二 5：块框与线/面同像素时块优先。
+        // 投影是 private，自测逻辑放在 ViewerWidget 里，这里只调公开入口。
+        const bool block_ok = view->self_test_block_priority();
+        std::fprintf(stderr, "[pick] --- block_priority selftest: %s ---\n",
+                     block_ok ? "PASS" : "FAIL");
         qApp->quit();
     });
 }
@@ -554,9 +565,10 @@ int main(int argc, char** argv) {
         apply_visible(it, it->checkState(0) == Qt::Checked);
     });
 
-    // ---- 树右键菜单：缩放到对象 / 选中高亮 / 显隐 ----
+    // ---- 树右键菜单：缩放 / 选中 / 显隐 / 按 ID 的显示属性 ----
     // “缩放到对象”用实体自己的 bbox 算相机位置和距离，
     // 面的 bbox 已经贴到对应侧面，所以缩到 x+ 面不会变成缩到整块。
+    // 样式菜单写的是 ViewerWidget 里的“原始覆盖”，继承状态由绘制时展开。
     tree->setContextMenuPolicy(Qt::CustomContextMenu);
     QObject::connect(tree, &QTreeWidget::customContextMenuRequested,
                      [&](const QPoint& pos) {
@@ -564,6 +576,7 @@ int main(int argc, char** argv) {
         if (!item) return;
         const mvw::u32 id = (mvw::u32)item->data(0, Qt::UserRole).toInt();
         const bool visible = item->checkState(0) == Qt::Checked;
+        const EntityStyle cur = view->entity_style(id);
 
         QMenu menu(&win);
         QAction* actZoom  = menu.addAction(QString::fromUtf8("缩放到此对象"));
@@ -571,6 +584,24 @@ int main(int argc, char** argv) {
         menu.addSeparator();
         QAction* actVis   = menu.addAction(visible ? QString::fromUtf8("隐藏")
                                                   : QString::fromUtf8("显示"));
+        menu.addSeparator();
+        QAction* actColor = menu.addAction(QString::fromUtf8("设置颜色…"));
+        QAction* actAlpha = menu.addAction(QString::fromUtf8("透明度…"));
+        QMenu* modeMenu = menu.addMenu(QString::fromUtf8("面模式"));
+        QAction* actModeInherit = modeMenu->addAction(QString::fromUtf8("继承"));
+        QAction* actModeLit     = modeMenu->addAction(QString::fromUtf8("光照"));
+        QAction* actModeFlat    = modeMenu->addAction(QString::fromUtf8("非光照"));
+        QAction* actModeWire    = modeMenu->addAction(QString::fromUtf8("线框"));
+        QAction* actModeSolid   = modeMenu->addAction(QString::fromUtf8("实体线框"));
+        actModeInherit->setCheckable(true);
+        actModeInherit->setChecked(cur.face_mode < 0);
+        QAction* modeActs[4] = { actModeLit, actModeFlat, actModeWire, actModeSolid };
+        for (int m = 0; m < 4; ++m) {
+            modeActs[m]->setCheckable(true);
+            modeActs[m]->setChecked(cur.face_mode == m);
+        }
+        QAction* actStyleClear = menu.addAction(QString::fromUtf8("清除样式"));
+
         QAction* chosen = menu.exec(tree->viewport()->mapToGlobal(pos));
         if (chosen == actZoom) {
             view->zoom_to_entity(id);
@@ -578,8 +609,79 @@ int main(int argc, char** argv) {
             view->select_entity(id, true);
         } else if (chosen == actVis) {
             apply_visible(item, !visible);
+        } else if (chosen == actColor) {
+            QColor init(160, 185, 210);
+            if (cur.color_on) init = QColor::fromRgbF(cur.rgb[0], cur.rgb[1], cur.rgb[2]);
+            const QColor c = QColorDialog::getColor(init, &win,
+                                                    QString::fromUtf8("设置实体颜色"));
+            if (c.isValid())
+                view->set_entity_color(id, true, (float)c.redF(), (float)c.greenF(),
+                                       (float)c.blueF());
+        } else if (chosen == actAlpha) {
+            bool ok = false;
+            const int curpct = cur.alpha_on ? (int)(cur.alpha * 100.0f + 0.5f) : 100;
+            const int v = QInputDialog::getInt(
+                &win, QString::fromUtf8("设置透明度"),
+                QString::fromUtf8("不透明度 0-100（100 = 清除覆盖）:"),
+                curpct, 0, 100, 5, &ok);
+            if (ok) {
+                if (v >= 100) view->set_entity_alpha(id, false, 1.0f);
+                else          view->set_entity_alpha(id, true, (float)v / 100.0f);
+            }
+        } else if (chosen == actModeInherit) {
+            view->set_entity_face_mode(id, -1);
+        } else if (chosen == actModeLit) {
+            view->set_entity_face_mode(id, kFaceLit);
+        } else if (chosen == actModeFlat) {
+            view->set_entity_face_mode(id, kFaceFlat);
+        } else if (chosen == actModeWire) {
+            view->set_entity_face_mode(id, kFaceWire);
+        } else if (chosen == actModeSolid) {
+            view->set_entity_face_mode(id, kFaceSolidWire);
+        } else if (chosen == actStyleClear) {
+            view->clear_entity_style(id);
         }
     });
+
+    // ---- 命令行按实体 ID 的显示属性（需求 §一 14、§一 20）----
+    // 解析阶段只记录：load_pack 成功会清空旧样式，早写会被抹掉。
+    struct EntityStyleCmd {
+        enum Kind { kColor, kAlpha, kMode };
+        Kind     kind;
+        mvw::u32 id;
+        float    r, g, b;
+        float    alpha;
+        int      mode;
+        EntityStyleCmd() : kind(kColor), id(0), r(1.0f), g(1.0f), b(1.0f),
+                           alpha(1.0f), mode(-1) {}
+    };
+    std::vector<EntityStyleCmd> entStyleCmds;
+    auto apply_entity_styles = [&]() {
+        for (size_t i = 0; i < entStyleCmds.size(); ++i) {
+            const EntityStyleCmd& c = entStyleCmds[i];
+            if (c.id >= view->entity_count()) {
+                std::fprintf(stderr, "[style] skip id=%u（实体不存在，共 %u 个）\n",
+                             (unsigned)c.id, view->entity_count());
+                continue;
+            }
+            if (c.kind == EntityStyleCmd::kColor) {
+                view->set_entity_color(c.id, true, c.r, c.g, c.b);
+                std::fprintf(stderr, "[style] id=%u color=#%02X%02X%02X\n", (unsigned)c.id,
+                             (int)(c.r * 255.0f + 0.5f), (int)(c.g * 255.0f + 0.5f),
+                             (int)(c.b * 255.0f + 0.5f));
+            } else if (c.kind == EntityStyleCmd::kAlpha) {
+                view->set_entity_alpha(c.id, true, c.alpha);
+                std::fprintf(stderr, "[style] id=%u alpha=%.2f\n", (unsigned)c.id,
+                             (double)c.alpha);
+            } else {
+                view->set_entity_face_mode(c.id, c.mode);
+                const char* mn = c.mode == kFaceLit ? "lit"
+                               : c.mode == kFaceFlat ? "flat"
+                               : c.mode == kFaceWire ? "wire" : "solid";
+                std::fprintf(stderr, "[style] id=%u mode=%s\n", (unsigned)c.id, mn);
+            }
+        }
+    };
 
     // ---- 状态栏 ----
     QLabel* statScene = new QLabel(QString::fromUtf8("未加载"));
@@ -711,6 +813,15 @@ int main(int argc, char** argv) {
     bool pickTest = false;
     bool wantColormap = false;
     QString fieldName;          // --field=名字：切换云图变量
+    // ---- 场数据局部更新（需求 §一 16）：--field-set=NAME:ID:VALUE，可重复 ----
+    // 解析阶段只记录：load_pack 会重建变量列表与 TBO，早写会被冲掉。
+    struct FieldSetCmd {
+        QString name;
+        std::vector<mvw::u32>   cells;
+        std::vector<float>      values;   // 与 cells 对齐；单个值会复制到每一项
+        FieldSetCmd() {}
+    };
+    std::vector<FieldSetCmd> fieldSetCmds;
     int  switchBench = 0;       // --switchbench=N：变量切换耗时
     bool wantSlice = false;
     bool wantSliceEdges = true;
@@ -739,6 +850,7 @@ int main(int argc, char** argv) {
     bool wantDefrag = false;   // --defrag：整理静态池碎片（全释放后重传）
     bool wantCompact = false;  // --compact：段级紧凑（搬段，不重传）
     bool wantScan = false;     // --pickscan=px,py,r：数一块 ID 缓冲里各类像素的占比
+    bool zoomCells = false;    // --zoom-cells：缩放到选中单元（或 --cell 指定的单元）
     int scanPx = 0, scanPy = 0, scanR = 6;
     int pivotAtPx = 0, pivotAtPy = 0;
     double pivotXYZ[3] = { 0.0, 0.0, 0.0 };
@@ -751,6 +863,67 @@ int main(int argc, char** argv) {
         if (a == "--notbo") { view->set_tbo_enabled(false); continue; }
         if (a.startsWith("--switchbench=")) { switchBench = a.mid(14).toInt(); continue; }
         if (a.startsWith("--field=")) { fieldName = a.mid(8); continue; }
+        if (a.startsWith("--field-set=")) {
+            // 字段名可能含空格：按第一个 ':' 分 NAME、最后一个 ':' 分 VALUE。
+            // 中间是 ID 列表：单个、逗号分隔或 a-b 范围（批量验收一次写 10 个单元）。
+            const QString v = a.mid(12);
+            const int first = v.indexOf(':');
+            const int last = v.lastIndexOf(':');
+            if (first <= 0 || last <= first) {
+                std::fprintf(stderr, "[field-set] %s skip: 格式应为 NAME:ID:VALUE\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            FieldSetCmd c;
+            c.name = v.left(first);
+            const QString idtxt = v.mid(first + 1, last - first - 1);
+            // VALUE 可以是一个数（批量同值）或逗号分隔的逐单元值。
+            const QStringList vparts = v.mid(last + 1).split(',');
+            bool vok = true;
+            for (int vi = 0; vi < vparts.size() && vok; ++vi) {
+                const QByteArray vb = vparts[vi].trimmed().toUtf8();
+                char* vend = 0;
+                const double dv = std::strtod(vb.constData(), &vend);
+                if (!vend || vend == vb.constData() || *vend != '\0') vok = false;
+                else c.values.push_back((float)dv);
+            }
+            if (!vok || c.values.empty()) {
+                std::fprintf(stderr, "[field-set] %s skip: VALUE 不是数字\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            bool idok = true;
+            const QStringList parts = idtxt.split(',', QString::SkipEmptyParts);
+            for (int pi = 0; pi < parts.size() && idok; ++pi) {
+                const QString s = parts[pi].trimmed();
+                const int dash = s.indexOf('-');
+                if (dash > 0) {
+                    bool aok = false, bok = false;
+                    const uint id0 = s.left(dash).trimmed().toUInt(&aok);
+                    const uint id1 = s.mid(dash + 1).trimmed().toUInt(&bok);
+                    if (!aok || !bok || id1 < id0 || (mvw::u64)(id1 - id0) > 1000000ull)
+                        idok = false;
+                    else
+                        for (uint q = id0; q <= id1; ++q) c.cells.push_back((mvw::u32)q);
+                } else {
+                    bool aok = false;
+                    const uint id0 = s.toUInt(&aok);
+                    if (!aok) idok = false;
+                    else      c.cells.push_back((mvw::u32)id0);
+                }
+            }
+            if (!idok || c.cells.empty()) {
+                std::fprintf(stderr, "[field-set] %s skip: ID 列表无效\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            // 单值 = 所有单元同一个值；多于一个值就按顺序一一对应（长度不等由
+            // update_cell_field 判为非法并 skip，方便验收“长度不匹配”）
+            if (c.values.size() == 1)
+                c.values.assign(c.cells.size(), c.values[0]);
+            fieldSetCmds.push_back(c);
+            continue;
+        }
         if (a == "--slice") { wantSlice = true; continue; }
         if (a == "--nosliceedges") { wantSliceEdges = false; continue; }
         if (a == "--wire") { wantWire = true; continue; }
@@ -781,6 +954,70 @@ int main(int argc, char** argv) {
         if (a.startsWith("--cell=")) {
             wantCellId = (unsigned)a.mid(7).toUInt();
             wantCell = true;
+            continue;
+        }
+        if (a == "--zoom-cells") { zoomCells = true; continue; }
+        // ---- 按实体 ID 的显示属性（可重复；非法格式打印 skip 后继续启动）----
+        if (a.startsWith("--ent-color=")) {
+            const QString v = a.mid(12);
+            const int colon = v.indexOf(':');
+            bool ok = false, hok = false;
+            const uint id = (colon > 0) ? v.left(colon).toUInt(&ok) : 0u;
+            const QString hex = (colon > 0) ? v.mid(colon + 1) : QString();
+            const uint rgb = hex.toUInt(&hok, 16);
+            if (!ok || !hok || hex.size() != 6) {
+                std::fprintf(stderr, "[style] skip %s（格式应为 ID:RRGGBB）\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            EntityStyleCmd c;
+            c.kind = EntityStyleCmd::kColor;
+            c.id = (mvw::u32)id;
+            c.r = (float)((rgb >> 16) & 0xFFu) / 255.0f;
+            c.g = (float)((rgb >> 8) & 0xFFu) / 255.0f;
+            c.b = (float)(rgb & 0xFFu) / 255.0f;
+            entStyleCmds.push_back(c);
+            continue;
+        }
+        if (a.startsWith("--ent-alpha=")) {
+            const QString v = a.mid(12);
+            const int colon = v.indexOf(':');
+            bool ok = false, aok = false;
+            const uint id = (colon > 0) ? v.left(colon).toUInt(&ok) : 0u;
+            const double al = (colon > 0) ? v.mid(colon + 1).toDouble(&aok) : 0.0;
+            if (!ok || !aok || !(al >= 0.0) || !(al <= 1.0)) {
+                std::fprintf(stderr, "[style] skip %s（格式应为 ID:0..1）\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            EntityStyleCmd c;
+            c.kind = EntityStyleCmd::kAlpha;
+            c.id = (mvw::u32)id;
+            c.alpha = (float)al;
+            entStyleCmds.push_back(c);
+            continue;
+        }
+        if (a.startsWith("--ent-mode=")) {
+            const QString v = a.mid(11);
+            const int colon = v.indexOf(':');
+            bool ok = false;
+            const uint id = (colon > 0) ? v.left(colon).toUInt(&ok) : 0u;
+            const QString m = (colon > 0) ? v.mid(colon + 1).toLower() : QString();
+            int mode = -1;
+            if (m == QStringLiteral("lit"))        mode = kFaceLit;
+            else if (m == QStringLiteral("flat"))  mode = kFaceFlat;
+            else if (m == QStringLiteral("wire"))  mode = kFaceWire;
+            else if (m == QStringLiteral("solid")) mode = kFaceSolidWire;
+            if (!ok || mode < 0) {
+                std::fprintf(stderr, "[style] skip %s（格式应为 ID:lit|flat|wire|solid）\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            EntityStyleCmd c;
+            c.kind = EntityStyleCmd::kMode;
+            c.id = (mvw::u32)id;
+            c.mode = mode;
+            entStyleCmds.push_back(c);
             continue;
         }
         if (a == "--cellpts") { wantCellPts = true; continue; }
@@ -847,6 +1084,31 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // ---- 场数据局部更新（需求 §一 16）----
+    // 加载成功、截图/基准之前按命令行顺序逐条执行；单条失败打印 skip 后继续。
+    auto apply_field_sets = [&]() {
+        for (size_t i = 0; i < fieldSetCmds.size(); ++i) {
+            const FieldSetCmd& c = fieldSetCmds[i];
+            const QByteArray nm = c.name.toUtf8();
+            if (view->update_cell_field(nm.constData(), c.cells, c.values)) {
+                bool same = true;
+                for (size_t k = 1; k < c.values.size(); ++k)
+                    if (c.values[k] != c.values[0]) { same = false; break; }
+                if (same) {
+                    std::fprintf(stderr, "[field-set] %s cells=%zu value=%g ok\n",
+                                 nm.constData(), c.cells.size(),
+                                 c.values.empty() ? 0.0 : (double)c.values[0]);
+                } else {
+                    std::fprintf(stderr, "[field-set] %s cells=%zu values=%zu ok\n",
+                                 nm.constData(), c.cells.size(), c.values.size());
+                }
+            } else {
+                std::fprintf(stderr, "[field-set] %s cells=%zu skip: 见上一条 [field-update] 原因\n",
+                             nm.constData(), c.cells.size());
+            }
+        }
+    };
+    if (!fieldSetCmds.empty()) apply_field_sets();
     if (!wantSliceEdges) {
         DisplayOptions o = view->options();
         o.slice_cell_edges = false;
@@ -948,6 +1210,9 @@ int main(int argc, char** argv) {
             view->print_pool_report();
         }
     }
+    // 包与数模都进场景之后再应用一次：CAD 实体 id 接在包实体之后。
+    // 还没有场景（例如 --open-after 的延迟加载）时先跳过，加载成功后再应用。
+    if (view->entity_count() > 0) apply_entity_styles();
     if (!selectName.isEmpty()) {
         // 拓扑联动验证：把名字匹配的实体都选上，看高亮边是不是沿面展开
         const QByteArray want = selectName.toUtf8();
@@ -1019,7 +1284,10 @@ int main(int argc, char** argv) {
         });
     }
     if (wantView >= 0) view->set_standard_view(wantView);
-    if (!shotDir.isEmpty()) run_shot_mode(view, shotDir, wantView, wantPivot ? pivotXYZ : 0);
+    // 单元缩放在 --cell / 框选之后执行；--shot 模式下由 run_shot_mode 在每步
+    // reset_view 之后重新应用（否则第一帧就被复位覆盖）。
+    if (zoomCells && shotDir.isEmpty()) view->zoom_to_selected_cells();
+    if (!shotDir.isEmpty()) run_shot_mode(view, shotDir, wantView, wantPivot ? pivotXYZ : 0, zoomCells);
     else if (benchFrames > 0) run_bench(view, benchFrames);
     else if (pickTest) QTimer::singleShot(400, [view]() { run_pick_test(view); });
 
@@ -1027,9 +1295,13 @@ int main(int argc, char** argv) {
     // 走 makeCurrent / build_scene / update 那一支，用来回归这个分支。
     if (!openAfter.isEmpty()) {
         const QString p = openAfter;
-        QTimer::singleShot(600, [load_file, p]() {
+        QTimer::singleShot(600, [load_file, p, apply_entity_styles, apply_field_sets]() {
             std::fprintf(stderr, "[cfdviewer] open-after: %s\n", p.toUtf8().constData());
-            load_file(p);
+            // 延迟加载走的是同一条 load 路径；加载成功（旧样式已被清空）后再套 CLI 样式
+            if (load_file(p)) {
+                apply_entity_styles();
+                apply_field_sets();
+            }
         });
     }
 

@@ -12,6 +12,7 @@
 #include <QString>
 #include <QSet>
 #include <QTimer>
+#include <map>
 #include <vector>
 
 #include "meshview/render_device.h"
@@ -79,6 +80,18 @@ struct PickResult {
     PickResult();
 };
 
+// 单个实体的显示属性覆盖（需求 §一 14、§一 20）。
+// 三个属性各自独立：没设置的属性沿实体树向上找最近一层有覆盖的实体，
+// 到根还没有就用全局 DisplayOptions。face_mode == -1 表示“继承”。
+struct EntityStyle {
+    bool  color_on;
+    float rgb[3];
+    bool  alpha_on;
+    float alpha;
+    int   face_mode;   // -1 = 继承；否则 FaceMode
+    EntityStyle();
+};
+
 class ViewerWidget : public QOpenGLWidget {
     Q_OBJECT
 
@@ -101,6 +114,14 @@ public:
     const mvw::EntityRecord* entity(unsigned i) const;
     void     set_entity_visible(mvw::u32 id, bool on);
     bool     entity_visible(mvw::u32 id) const;
+    // ---- 按实体 ID 的显示属性（需求 §一 14、§一 20）----
+    // 只记录“覆盖”；沿 parent 的继承在绘制/拾取时由 effective_entity_style 展开。
+    void set_entity_color(mvw::u32 id, bool on, float r, float g, float b);
+    void set_entity_alpha(mvw::u32 id, bool on, float a);
+    void set_entity_face_mode(mvw::u32 id, int mode);   // -1 清除覆盖
+    void clear_entity_style(mvw::u32 id);
+    void clear_all_entity_styles();
+    EntityStyle entity_style(mvw::u32 id) const;        // 原始覆盖，不展开继承
     // 体网格内部面（实体名 "interior"）的显隐。默认关：全展开就是亿级图元。
     void     set_show_interior(bool on);
     // 把一个块的几何从显存里撤掉：段归还池，绘制与拾取都看不到它。
@@ -132,6 +153,9 @@ public:
     void set_pick_mask(int mask);
     bool pick_at(int px, int py, PickResult* out);       // 屏幕坐标拾取
     int  box_select(int x0, int y0, int x1, int y1);     // 框选，返回命中数
+    // 拾取自测（需求 §二 5）：块框与面/线落在同一像素时，块必须优先。
+    // 投影是 private，--picktest 只调这个入口，不直接碰内部状态。
+    bool self_test_block_priority();
     void select_all();
     void clear_selection();
     // 按实体 id 选中/取消（命令行与脚本验证用，也供面板调用）
@@ -150,6 +174,9 @@ public:
     // 0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z 6=等轴测
     void set_standard_view(int v);
     void zoom_to_selection();                // 缩放到选中对象
+    // 缩放到选中单元的包围盒；没有单元选择时用 link_cell_（--cell / 点选），
+    // 两者都没有则全景复位（需求 §二 8）
+    void zoom_to_selected_cells();
     void set_pivot(double x, double y, double z);  // 旋转中心定位（需求 §一 12）
     // 把坐标原点搬到屏幕像素命中的位置（Alt + 左键单击）；返回是否命中
     bool pivot_at_screen(int px, int py);
@@ -179,6 +206,13 @@ public:
     QString field_name(int i) const;
     int     active_field() const { return active_field_; }
     bool    set_active_field(int i);
+    // 运行时改某个标量场的值（需求 §一 16），云图立即更新，不用重载包。
+    // cells 按场自身的索引空间给出：单元场=单元号；节点场=单元号（写它的角点
+    // 节点，验收样例包里的 Pressure 就是节点场）。首次写会整条复制一份可写副本，
+    // 非法输入返回 false 并打印原因，不崩溃。
+    bool    update_cell_field(const char* name,
+                              const std::vector<mvw::u32>& cells,
+                              const std::vector<float>& values);
     // 关掉 TBO 采样，强制退回“重烘顶点标量”，用来做 A/B 对照
     void    set_tbo_enabled(bool on) { tbo_enabled_ = on; }
     bool    tbo_enabled() const { return tbo_enabled_; }
@@ -258,6 +292,10 @@ private:
     bool pick_gpu(int px, int py, PickResult* out);
     // 纯包围盒射线拾取（块级与实体级，便宜且不依赖像素）
     bool pick_box(int px, int py, PickResult* out);
+    // 块边框拾取：块不参与 ID 渲染，把每个可见块包围盒的 12 条棱投影到屏幕，
+    // 光标阈值内（默认 3 px，MVW_BLOCK_PICK_PX 可覆盖）最近的一条算命中。
+    // 比当前几何命中更远的棱视为被遮挡，不返回。
+    bool pick_block_edge(int px, int py, PickResult* out);
     // 旧包围盒框选，像素级没命中时兼底（块没有像素）
     int  box_select_box(int x0, int y0, int x1, int y1);
     // 抽稀级别（绘制与拾取必须用同一级，否则拾到的不是屏幕上画的那批图元）
@@ -286,6 +324,8 @@ private:
     // 找某个单元的节点坐标（全局），返回节点数；0 表示查不到。
     // 覆盖显式拓扑（format 0）与结构化索引空间（format 1）。
     mvw::u32 cell_node_positions(mvw::u32 cell, std::vector<double>& xyz) const;
+    // 三个属性各自沿 parent 找最近的覆盖；没有覆盖时 face_mode=-1、*_on=false
+    EntityStyle effective_entity_style(mvw::u32 ent) const;
     // 渲一遍 ID 缓冲（与拾取共用）。调用方随后用 end / read_region 收尾。
     // px/py 非负时先做射线-块筛选：只画光标射线能穿过的块。
     // 1 亿三角形全画一遍要 22 ms，射线通常只穿过 2~4 块，能降到 1~2 ms。
@@ -347,6 +387,9 @@ private:
     std::vector<int>      quads_;         // 每块的边界四边形数（估网格密度）
     std::vector<mvw::u32> block_entity_;  // 块 -> 实体 id
     std::vector<mvw::u8>  entity_visible_;
+    // 按实体 ID 的显示属性覆盖（颜色 / 透明度 / 面模式）。加载新包成功时清空，
+    // 避免旧包的 ID 串到新包上。
+    std::map<mvw::u32, EntityStyle> entity_styles_;
     std::vector<mvw::BBox3d> block_box_;  // 块包围盒（拾取用）
     // v5：每块的 quad->cell 表（直接指向 mmap，不拷贝）
     std::vector<const mvw::u32*> block_quad_cell_;
@@ -384,6 +427,9 @@ private:
 
     // 拾取
     PickResult hover_;
+    // pick_at 在调 pick_block_edge 之前写入当前像素的几何命中深度（<0 = 没命中），
+    // 用来判断块框棱是否被更近的几何挡住。
+    double pick_geom_t_;
     QSet<unsigned> selected_;
     QString   hover_text_;
 
@@ -409,9 +455,18 @@ private:
         mvw::u32 assoc;
         float lo, hi;
         bool  range_ok;
+        // 非空 = 已经复制出一份可写数据（局部更新的镜像）；空 = 直接读 mmap。
+        // 1 亿单元的场约 400 MB，所以只在第一次写时整条复制。
+        std::vector<float> edit;
         FieldInfo() : rec(0xFFFFFFFFu), assoc(0), lo(0.0f), hi(1.0f), range_ok(false) {}
     };
     std::vector<FieldInfo> fields_;
+    // 场值的唯一读入口：有编辑副本用副本，否则读只读映射。
+    // 所有读场的地方（范围、拾取、切片、悬停、TBO 上传、重烘）都走它，
+    // 否则会出现“云图变了、悬停数值没变”。
+    const float* field_values(const FieldInfo& fi) const;
+    // 节点场按单元写入用：取一个单元的全局节点号；返回个数，0 = 查不到。
+    mvw::u32 cell_node_ids(mvw::u32 cell, std::vector<mvw::u32>& ids) const;
     int    active_field_;
     // ---- 场数据 TBO ----
     struct FieldTboSlot {

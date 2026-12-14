@@ -445,6 +445,16 @@ bool RenderDevice::create_tbo(const void* data, u64 bytes, gl::GLenum fmt, Tbo& 
     return true;
 }
 
+bool RenderDevice::update_tbo(Tbo& t, const void* data, u64 bytes, u64 offset) {
+    if (!ready_ || t.buf == 0 || !data || bytes == 0) return false;
+    // 先减再比，避免 offset+bytes 在 u64 上溢出
+    if (offset > t.bytes || bytes > t.bytes - offset) return false;
+    api_.BindBuffer(GL_TEXTURE_BUFFER, t.buf);
+    api_.BufferSubData(GL_TEXTURE_BUFFER, (gl::GLintptr)offset, (gl::GLsizeiptr)bytes, data);
+    api_.BindBuffer(GL_TEXTURE_BUFFER, 0);
+    return true;
+}
+
 void RenderDevice::destroy_tbo(Tbo& t) {
     if (ready_) {
         if (t.tex) api_.DeleteTextures(1, &t.tex);

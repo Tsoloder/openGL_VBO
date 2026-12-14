@@ -25,6 +25,21 @@ D:/Application/Qt/Qt5.12.2/5.12.2/msvc2017_64/bin/windeployqt.exe --release buil
 - 双击 `启动查看器.cmd`：打开空窗口，之后用菜单「文件 → 打开 CGNS / 网格包」
 - 把 `.cgns` 或 `.mvpack` 拖到该脚本上：直接带文件启动
 
+## 示例数据
+
+仓库不包含网格包（`*.mvpack` 被 gitignore）。在仓库根目录生成一个 96³ 单元的 demo 包：
+
+```
+powershell -File tools\make_demo.ps1
+```
+
+默认输出 `demo.mvpack`（约 34 MB）；要换规模用 `-N 64`，要换路径用 `-Out other.mvpack`。
+
+当前包格式是 v11，旧版本生成的包（例如 v9 的 `demo.mvpack`）打开会报 `Unsupported`，
+必须在当前版本下重新生成，不能跨版本复用。
+
+性能基准见 [`docs/Benchmark.md`](docs/Benchmark.md)，缺口修复方案见 [`docs/Remediation-Plan.md`](docs/Remediation-Plan.md)。
+
 ## 数据转换
 
 合成结构网格（用于压力测试）：

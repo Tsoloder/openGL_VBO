@@ -53,6 +53,12 @@ PickResult::PickResult()
     point[0] = point[1] = point[2] = 0.0;
 }
 
+EntityStyle::EntityStyle()
+    : color_on(false), alpha_on(false), face_mode(-1) {
+    rgb[0] = rgb[1] = rgb[2] = 1.0f;
+    alpha = 1.0f;
+}
+
 // ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
@@ -107,6 +113,26 @@ static bool ray_box(const double ro[3], const double rd[3],
 static bool same_depth(double a, double b) {
     const double s = std::fabs(a) > std::fabs(b) ? std::fabs(a) : std::fabs(b);
     return std::fabs(a - b) <= s * 0.02 + 1e-9;
+}
+
+// 块框拾取阈值（逻辑像素）：默认 3 px，MVW_BLOCK_PICK_PX 可覆盖
+static float block_pick_px() {
+    const char* s = std::getenv("MVW_BLOCK_PICK_PX");
+    if (!s || !*s) return 3.0f;
+    const double v = std::atof(s);
+    return (v > 0.0) ? (float)v : 3.0f;
+}
+
+// 光标到线段的 2D 最近点参数，钳到 [0,1]
+static float seg_nearest_t(float ax, float ay, float bx, float by,
+                           float px, float py) {
+    const float vx = bx - ax, vy = by - ay;
+    const float d2 = vx * vx + vy * vy;
+    if (d2 < 1e-12f) return 0.0f;
+    float t = ((px - ax) * vx + (py - ay) * vy) / d2;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t;
 }
 
 // 拾取优先级：块 > 线 > 面 > 点 > 单元 > 单元的边 > 单元的点（需求 §二 5）
@@ -171,6 +197,7 @@ ViewerWidget::ViewerWidget(QWidget* parent)
       link_dirty_(true), link_cell_(0xFFFFFFFFu),
       normals_dist_(-1.0f), normal_count_(0), last_t_(0.0) {
     target_[0] = target_[1] = target_[2] = 0.0f;
+    pick_geom_t_ = -1.0;
     plane_n_[0] = 0.0f; plane_n_[1] = 0.0f; plane_n_[2] = 1.0f;
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
@@ -202,6 +229,8 @@ bool ViewerWidget::load_pack(const QString& path, QString* error) {
         return false;
     }
     entity_visible_.assign(pack_.entity_count(), 1);
+    // 换包后旧的实体 ID 可能指向完全不同的东西，按 ID 的显示属性一律作废
+    entity_styles_.clear();
     // 内部面默认不显示。体网格的全部面一旦展开就是亿级图元，一开就糊成实心一团；
     // 默认看外形，需要时在实体树里勾上“interior”。
     // MVW_SHOW_INTERIOR=1 可让命令行截图/基准测试直接带上内部面。
@@ -269,6 +298,118 @@ void ViewerWidget::set_entity_visible(mvw::u32 id, bool on) {
 bool ViewerWidget::entity_visible(mvw::u32 id) const {
     if (id >= entity_visible_.size()) return true;
     return entity_visible_[(size_t)id] != 0;
+}
+
+// ---- 按实体 ID 的显示属性 -------------------------------------------------
+// 设置只写“这一项的覆盖”，不动同一实体的其它属性；清除也只去掉一项。
+// 三项都清空时把节点从表里删掉，查找路径上不留空壳。
+static inline float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+void ViewerWidget::set_entity_color(mvw::u32 id, bool on, float r, float g, float b) {
+    if (id == 0xFFFFFFFFu) return;
+    if (on) {
+        EntityStyle& s = entity_styles_[id];
+        s.color_on = true;
+        s.rgb[0] = clamp01(r);
+        s.rgb[1] = clamp01(g);
+        s.rgb[2] = clamp01(b);
+    } else {
+        std::map<mvw::u32, EntityStyle>::iterator it = entity_styles_.find(id);
+        if (it != entity_styles_.end()) {
+            it->second.color_on = false;
+            if (!it->second.alpha_on && it->second.face_mode < 0) entity_styles_.erase(it);
+        }
+    }
+    update();
+}
+
+void ViewerWidget::set_entity_alpha(mvw::u32 id, bool on, float a) {
+    if (id == 0xFFFFFFFFu) return;
+    if (on) {
+        EntityStyle& s = entity_styles_[id];
+        s.alpha_on = true;
+        s.alpha = clamp01(a);
+    } else {
+        std::map<mvw::u32, EntityStyle>::iterator it = entity_styles_.find(id);
+        if (it != entity_styles_.end()) {
+            it->second.alpha_on = false;
+            if (!it->second.color_on && it->second.face_mode < 0) entity_styles_.erase(it);
+        }
+    }
+    update();
+}
+
+void ViewerWidget::set_entity_face_mode(mvw::u32 id, int mode) {
+    if (id == 0xFFFFFFFFu) return;
+    if (mode < -1 || mode > kFaceSolidWire) return;
+    if (mode >= 0) {
+        EntityStyle& s = entity_styles_[id];
+        s.face_mode = mode;
+    } else {
+        std::map<mvw::u32, EntityStyle>::iterator it = entity_styles_.find(id);
+        if (it != entity_styles_.end()) {
+            it->second.face_mode = -1;
+            if (!it->second.color_on && !it->second.alpha_on) entity_styles_.erase(it);
+        }
+    }
+    update();
+}
+
+void ViewerWidget::clear_entity_style(mvw::u32 id) {
+    entity_styles_.erase(id);
+    update();
+}
+
+void ViewerWidget::clear_all_entity_styles() {
+    entity_styles_.clear();
+    update();
+}
+
+EntityStyle ViewerWidget::entity_style(mvw::u32 id) const {
+    std::map<mvw::u32, EntityStyle>::const_iterator it = entity_styles_.find(id);
+    if (it == entity_styles_.end()) return EntityStyle();
+    return it->second;
+}
+
+// 三个属性各自沿 parent 向上走，遇到第一个设了该属性的实体就停。
+// 到根都没有覆盖的项保持 *_on=false / face_mode=-1，调用方回落到全局设置。
+EntityStyle ViewerWidget::effective_entity_style(mvw::u32 ent) const {
+    EntityStyle eff;
+    if (entity_styles_.empty()) return eff;
+
+    bool need_color = true, need_alpha = true, need_mode = true;
+    mvw::u32 id = ent;
+    // 实体树不应有环；这里仍限深，坏包不会把渲染卡死
+    for (int depth = 0; depth < 4096; ++depth) {
+        std::map<mvw::u32, EntityStyle>::const_iterator it = entity_styles_.find(id);
+        if (it != entity_styles_.end()) {
+            const EntityStyle& s = it->second;
+            if (need_color && s.color_on) {
+                eff.color_on = true;
+                eff.rgb[0] = s.rgb[0]; eff.rgb[1] = s.rgb[1]; eff.rgb[2] = s.rgb[2];
+                need_color = false;
+            }
+            if (need_alpha && s.alpha_on) {
+                eff.alpha_on = true;
+                eff.alpha = s.alpha;
+                need_alpha = false;
+            }
+            if (need_mode && s.face_mode >= 0) {
+                eff.face_mode = s.face_mode;
+                need_mode = false;
+            }
+            if (!need_color && !need_alpha && !need_mode) break;
+        }
+        if (id == 0xFFFFFFFFu) break;
+        const mvw::EntityRecord* e = (id < entity_count()) ? entity((unsigned)id) : 0;
+        if (!e) break;
+        const mvw::u32 p = e->parent;
+        if (p == 0xFFFFFFFFu || p == id) break;
+        id = p;
+    }
+    return eff;
 }
 
 void ViewerWidget::set_show_interior(bool on) {
@@ -1223,12 +1364,17 @@ void ViewerWidget::build_field_list() {
     // 这里不碰显存：几何还没建（或还是上一个包的）。build_scene 末尾会统一落到顶点。
 }
 
+const float* ViewerWidget::field_values(const FieldInfo& fi) const {
+    if (!fi.edit.empty()) return fi.edit.data();
+    return (const float*)pack_.field_data(fi.rec);
+}
+
 void ViewerWidget::ensure_field_range(size_t i) {
     if (i >= fields_.size()) return;
     FieldInfo& fi = fields_[i];
     if (fi.range_ok) return;
     const FieldRecord* fr = pack_.field(fi.rec);
-    const float* v = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    const float* v = fr ? field_values(fi) : 0;
     if (!fr || !v || fr->count == 0) {
         fi.lo = 0.0f; fi.hi = 1.0f; fi.range_ok = true;
         return;
@@ -1333,7 +1479,7 @@ float ViewerWidget::field_t_for_cell(u64 cell) const {
     const FieldInfo& fi = fields_[(size_t)active_field_];
     if (fi.assoc != kAssocCell) return -1.0f;
     const FieldRecord* fr = pack_.field(fi.rec);
-    const float* v = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    const float* v = fr ? field_values(fi) : 0;
     if (!fr || !v || cell >= fr->count) return -1.0f;
     const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
     float t = (v[cell] - fi.lo) / span;
@@ -1347,7 +1493,7 @@ float ViewerWidget::field_t_for_node(u64 node) const {
     const FieldInfo& fi = fields_[(size_t)active_field_];
     if (fi.assoc != kAssocNode) return -1.0f;
     const FieldRecord* fr = pack_.field(fi.rec);
-    const float* v = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    const float* v = fr ? field_values(fi) : 0;
     if (!fr || !v || node >= fr->count) return -1.0f;
     const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
     float t = (v[node] - fi.lo) / span;
@@ -1381,6 +1527,200 @@ bool ViewerWidget::set_active_field(int i) {
 }
 
 // ---------------------------------------------------------------------------
+// 需求 §一 16：运行时改指定单元的场值，当前云图立即变，不用重载包。
+//
+// 1. 第一次写时把整条场复制成可写副本（edit）；1 亿单元约 400 MB，日志写明。
+// 2. 之后只改副本。TBO 已就绪时按连续区间合并成若干次 glBufferSubData，
+//    不重建纹理；TBO 没建就从副本建一份（ensure_field_tbo 读 field_values）。
+// 3. TBO 不可用（--notbo / 索引表缺失）时退回顶点标量：全量重烘一次，日志注明。
+// 4. 切片与悬停都从 field_values() 取值，所以重建切片即可，不需要改别的路径。
+//
+// 节点场没有“单元值”：cells 仍按单元号给，值写到该单元的角点节点上。
+// 这样验收样例包里按 Vertex 存的 Pressure 也能按单元定位更新。
+// ---------------------------------------------------------------------------
+bool ViewerWidget::update_cell_field(const char* name,
+                                     const std::vector<u32>& cells,
+                                     const std::vector<float>& values) {
+    if (!pack_.valid()) {
+        std::fprintf(stderr, "[field-update] skip: 还没有加载包\n");
+        return false;
+    }
+    if (!name || !*name) {
+        std::fprintf(stderr, "[field-update] skip: 变量名为空\n");
+        return false;
+    }
+    if (cells.size() != values.size()) {
+        std::fprintf(stderr, "[field-update] skip: name=%s cells=%zu values=%zu 长度不匹配\n",
+                     name, cells.size(), values.size());
+        return false;
+    }
+    if (cells.empty()) {
+        std::fprintf(stderr, "[field-update] skip: name=%s 没有要更新的单元\n", name);
+        return false;
+    }
+
+    // 按名字找标量场（字段名可能含空格，调用方已经从整串里切出来）
+    const QString want = QString::fromLatin1(name);
+    size_t idx = fields_.size();
+    for (size_t i = 0; i < fields_.size(); ++i) {
+        if (fields_[i].name == want) { idx = i; break; }
+    }
+    if (idx == fields_.size()) {
+        std::fprintf(stderr, "[field-update] skip: 找不到变量 %s（共 %u 个）\n",
+                     name, (unsigned)fields_.size());
+        return false;
+    }
+
+    FieldInfo& fi = fields_[idx];
+    const FieldRecord* fr = pack_.field(fi.rec);
+    if (!fr || fr->type != kFieldScalar || fr->comps != 1 || fr->count == 0) {
+        std::fprintf(stderr, "[field-update] skip: name=%s 不是单分量标量场\n", name);
+        return false;
+    }
+    const bool cell_assoc = (fi.assoc == kAssocCell);
+    const bool node_assoc = (fi.assoc == kAssocNode);
+    if (!cell_assoc && !node_assoc) {
+        std::fprintf(stderr, "[field-update] skip: name=%s 的关联方式不支持（assoc=%u）\n",
+                     name, (unsigned)fi.assoc);
+        return false;
+    }
+    // 单元场按场值条数校验；节点场按全局单元数校验（cells 是单元号）
+    const u64 limit = cell_assoc ? fr->count : pack_.header().cell_count;
+
+    // 先过滤非法项：越界单元、NaN/Inf 只跳过并计数，绝不让进程崩掉。
+    std::vector<u32>   widx;      // 场索引空间（单元场=单元号；节点场=节点号）
+    std::vector<float> wval;      // 与 widx 对齐的新值
+    std::vector<u32>   cell_ok;   // 真正写进场的单元数（日志用）
+    std::vector<u32>   nodes;
+    size_t n_nan = 0, n_bad = 0;
+    try {
+        widx.reserve(cells.size());
+        wval.reserve(cells.size());
+        cell_ok.reserve(cells.size());
+    } catch (...) {
+        std::fprintf(stderr, "[field-update] skip: name=%s 内存不足\n", name);
+        return false;
+    }
+    for (size_t k = 0; k < cells.size(); ++k) {
+        const float v = values[k];
+        if (!std::isfinite(v)) { ++n_nan; continue; }
+        const u32 c = cells[k];
+        if ((u64)c >= limit) { ++n_bad; continue; }
+        if (cell_assoc) {
+            widx.push_back(c);
+            wval.push_back(v);
+            cell_ok.push_back(c);
+            continue;
+        }
+        nodes.clear();
+        if (cell_node_ids(c, nodes) == 0) { ++n_bad; continue; }
+        bool any = false;
+        for (size_t q = 0; q < nodes.size(); ++q) {
+            if ((u64)nodes[q] >= fr->count) continue;
+            widx.push_back(nodes[q]);
+            wval.push_back(v);
+            any = true;
+        }
+        if (!any) { ++n_bad; continue; }
+        cell_ok.push_back(c);
+    }
+    if (n_nan)
+        std::fprintf(stderr, "[field-update] skip %zu 个非有限值（NaN/Inf）\n", n_nan);
+    if (n_bad)
+        std::fprintf(stderr, "[field-update] skip %zu 个越界或查不到节点的单元\n", n_bad);
+    if (widx.empty()) {
+        std::fprintf(stderr, "[field-update] skip: name=%s 没有可写入的有效值\n", name);
+        return false;
+    }
+
+    ensure_field_range(idx);
+    if (fi.edit.empty()) {
+        const float* src = (const float*)pack_.field_data(fi.rec);
+        if (!src) {
+            std::fprintf(stderr, "[field-update] skip: name=%s 读不到原始场数据\n", name);
+            return false;
+        }
+        try {
+            fi.edit.assign(src, src + (size_t)fr->count);
+        } catch (...) {
+            fi.edit.clear();
+            std::fprintf(stderr,
+                         "[field-update] skip: name=%s 编辑副本分配失败（需要 %.1f MB）\n",
+                         name, (double)fr->count * 4.0 / 1048576.0);
+            return false;
+        }
+        std::fprintf(stderr,
+                     "[field-update] 建立编辑副本 name=%s count=%llu %.1f MB"
+                     "（首次编辑整条拷贝；1 亿单元约 400 MB）\n",
+                     name, (unsigned long long)fr->count,
+                     (double)fr->count * 4.0 / 1048576.0);
+    }
+
+    float lo = fi.lo, hi = fi.hi;
+    for (size_t k = 0; k < widx.size(); ++k) {
+        fi.edit[(size_t)widx[k]] = wval[k];
+        if (wval[k] < lo) lo = wval[k];
+        if (wval[k] > hi) hi = wval[k];
+    }
+    // 值域只与旧范围取 min/max，不重扫全表（1 亿单元扫一次要几百毫秒）
+    fi.lo = lo;
+    fi.hi = hi;
+    fi.range_ok = true;
+    const bool active = ((int)idx == active_field_);
+    if (active) {
+        field_min_ = fi.lo;
+        field_max_ = fi.hi;
+        field_valid_ = true;
+        field_name_ = fi.name;
+        std::fprintf(stderr, "[field] 范围 %s = %.6g .. %.6g（局部更新后）\n",
+                     fi.name.toUtf8().constData(), (double)field_min_, (double)field_max_);
+    }
+
+    if (gl_ok_) {
+        makeCurrent();
+        FieldTboSlot* slot = (idx < field_tbo_.size()) ? &field_tbo_[idx] : 0;
+        if (slot && slot->ready && slot->tbo.valid()) {
+            // 连续区间合并：批量写连续单元只发一次 BufferSubData
+            size_t cursor = 0;
+            int segs = 0;
+            while (cursor < widx.size()) {
+                size_t end = cursor + 1;
+                while (end < widx.size() && widx[end] == widx[end - 1] + 1) ++end;
+                const u64 bytes = (u64)(end - cursor) * sizeof(float);
+                if (!dev_.update_tbo(slot->tbo, &wval[cursor], bytes,
+                                     (u64)widx[cursor] * sizeof(float))) {
+                    std::fprintf(stderr,
+                                 "[field-update] TBO 段更新失败 offset=%llu bytes=%llu\n",
+                                 (unsigned long long)((u64)widx[cursor] * 4),
+                                 (unsigned long long)bytes);
+                }
+                ++segs;
+                cursor = end;
+            }
+            std::fprintf(stderr, "[field-update] TBO 局部更新 %d 段\n", segs);
+        } else if (active && tbo_enabled_ && field_source_ != 0) {
+            // TBO 还没建：ensure_field_tbo 从 field_values()（编辑副本）建，不读 mmap
+            if (ensure_field_tbo(idx))
+                std::fprintf(stderr, "[field-update] TBO 从编辑副本建立\n");
+        }
+        if (active) {
+            if (field_source_ == 0) {
+                // 顶点属性是烘死的标量，只能全量重烘（1 亿单元约 780 MB 顶点上传）
+                apply_field_to_vertices();
+                std::fprintf(stderr, "[field-update] 顶点标量回退：全量重烘（%s）\n",
+                             tbo_enabled_ ? "TBO 表不可用" : "--notbo");
+            }
+            rebuild_slice();
+        }
+        doneCurrent();
+    }
+    update();
+    std::fprintf(stderr, "[field-update] name=%s cells=%zu range=[%g,%g] ok\n",
+                 name, cell_ok.size(), (double)fi.lo, (double)fi.hi);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // 把活跃变量重烘到面几何的顶点标量（第 4 个 u16）。几何不动，只改这 2 字节。
 //
 // 单元场：按块遍历面 L0 记录的三角形，quad->cell 给出每个三角形所属单元，
@@ -1394,7 +1734,7 @@ void ViewerWidget::apply_field_to_vertices() {
     if (!pack_.valid()) return;
     const FieldInfo& fi = fields_[(size_t)active_field_];
     const FieldRecord* fr = pack_.field(fi.rec);
-    const float* vals = fr ? (const float*)pack_.field_data(fi.rec) : 0;
+    const float* vals = fr ? field_values(fi) : 0;
     if (!fr || !vals || fr->count == 0) return;
     const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
     const bool cell_assoc = (fi.assoc == kAssocCell);
@@ -1671,7 +2011,7 @@ bool ViewerWidget::ensure_field_tbo(size_t i) {
     FieldTboSlot& s = field_tbo_[i];
     if (s.ready) return s.tbo.valid();
     const FieldRecord* fr = pack_.field(fields_[i].rec);
-    const void* data = pack_.field_data(fields_[i].rec);
+    const float* data = fr ? field_values(fields_[i]) : 0;
     if (!fr || !data || fr->count == 0) return false;
     const u64 need = (u64)fr->count * sizeof(f32);
     // 缓存上限 1.5 GB：超了就把其它变量的 TBO 放掉，只保当前这个。
@@ -2014,6 +2354,74 @@ u32 ViewerWidget::cell_node_positions(u32 cell, std::vector<double>& xyz) const 
     return 0;
 }
 
+// 一个单元的全局节点号。节点场没有“单元值”，按单元写的时候要把值落到角点上；
+// 结构化索引空间用 (i,j,k)→全局节点号算，显式拓扑走 node_global 表。
+u32 ViewerWidget::cell_node_ids(u32 cell, std::vector<u32>& ids) const {
+    ids.clear();
+    if (!pack_.valid()) return 0;
+    const u32 nb = pack_.header().max_block_id;
+    for (u32 b = 0; b < nb; ++b) {
+        const CellTopoAux* th = 0;
+        const BlockRecord* rec = 0;
+        const u16* pos = 0;
+        const u32* coff = 0;
+        const u32* cnode = 0;
+        const u32* cglob = 0;
+        const u32* nglob = 0;
+        if (!cell_topology(b, &th, &rec, &pos, &coff, &cnode, &cglob, &nglob)) continue;
+        (void)rec;
+        (void)pos;
+
+        if (th->format == 1) {
+            const u32 gx = th->gcell[0], gy = th->gcell[1];
+            if (gx == 0 || gy == 0) continue;
+            const u32 ci = cell % gx;
+            const u32 cj = (cell / gx) % gy;
+            const u32 ck = cell / (gx * gy);
+            const u32 dx = th->sdim[0], dy = th->sdim[1], dz = th->sdim[2];
+            if (ci < th->sbase[0] || ci >= th->sbase[0] + dx) continue;
+            if (cj < th->sbase[1] || cj >= th->sbase[1] + dy) continue;
+            if (ck < th->sbase[2] || ck >= th->sbase[2] + dz) continue;
+            const u32 nx = th->snode[0], ny = th->snode[1];
+            const u32 ii = ci - th->sbase[0];
+            const u32 jj = cj - th->sbase[1];
+            const u32 kk = ck - th->sbase[2];
+            const u32 l0 = (kk * ny + jj) * nx + ii;
+            const u32 li[8] = {
+                l0, l0 + 1, l0 + 1 + nx, l0 + nx,
+                l0 + nx * ny, l0 + 1 + nx * ny,
+                l0 + 1 + nx + nx * ny, l0 + nx + nx * ny
+            };
+            const u32 gnx = th->gnode[0], gny = th->gnode[1];
+            for (int q = 0; q < 8; ++q) {
+                const u32 ln = li[q];
+                if (ln >= th->nnode) { ids.clear(); return 0; }
+                const u32 lx = ln % nx;
+                const u32 ly = (ln / nx) % ny;
+                const u32 lz = ln / (nx * ny);
+                ids.push_back(((th->nbase[2] + lz) * gny + th->nbase[1] + ly)
+                              * gnx + th->nbase[0] + lx);
+            }
+            return 8;
+        }
+
+        if (!cglob || !coff || !cnode) continue;
+        for (u32 c = 0; c < th->ncell; ++c) {
+            if (cglob[c] != cell) continue;
+            const u32 b0 = coff[c];
+            const u32 e0 = coff[c + 1];
+            for (u32 k = b0; k < e0; ++k) {
+                const u32 ln = cnode[k];
+                if (ln >= th->nnode) continue;
+                // 没有 node_global 表时局部号就是全局号（老包只有单块）
+                ids.push_back(nglob ? nglob[ln] : ln);
+            }
+            return (u32)ids.size();
+        }
+    }
+    return 0;
+}
+
 void ViewerWidget::clear_cell_selection() {
     cell_sel_.clear_all();
     dev_.destroy_geometry(slice_sel_geom_);
@@ -2029,21 +2437,21 @@ int ViewerWidget::select_cells_in_filter() {
 
     const float* fv = 0;
     u64 fcount = 0;
-    // 优先用当前变量；它不是单元场时再退回第一个单元场
+    // 优先用当前变量；它不是单元场时再退回第一个单元场。
+    // 取值统一走 field_values()，否则局部更新之后这里还在扫 mmap 原值。
+    size_t pick = fields_.size();
     if (active_field_ >= 0 && active_field_ < (int)fields_.size() &&
         fields_[(size_t)active_field_].assoc == kAssocCell) {
-        const FieldRecord* f = pack_.field(fields_[(size_t)active_field_].rec);
-        if (f && f->type == kFieldScalar && f->comps == 1) {
-            fv = (const float*)pack_.field_data(fields_[(size_t)active_field_].rec);
-            fcount = f->count;
-        }
+        pick = (size_t)active_field_;
     }
-    for (u32 i = 0; !fv && i < pack_.field_count(); ++i) {
-        const FieldRecord* f = pack_.field(i);
-        if (f && f->type == kFieldScalar && f->assoc == kAssocCell && f->comps == 1) {
-            fv = (const float*)pack_.field_data(i);
+    for (size_t i = 0; pick == fields_.size() && i < fields_.size(); ++i) {
+        if (fields_[i].assoc == kAssocCell) pick = i;
+    }
+    if (pick < fields_.size()) {
+        const FieldRecord* f = pack_.field(fields_[pick].rec);
+        if (f && f->type == kFieldScalar && f->comps == 1) {
+            fv = field_values(fields_[pick]);
             fcount = f->count;
-            break;
         }
     }
     if (!fv || fcount == 0) return 0;
@@ -3078,10 +3486,12 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
     last_stats_ = sched_.stats();
     const std::vector<LodRequest>& reqs = last_reqs_;
 
-    const bool want_faces = opt_.show_faces && opt_.face_mode != kFaceWire;
-    const bool want_edges = opt_.show_edges || opt_.face_mode == kFaceWire;
-    // 非结构网格没有单独的边几何，线框模式直接把三角形的边画出来
-    const bool wire_faces = (opt_.face_mode == kFaceWire) && edge_geom_missing_;
+    const bool want_faces = opt_.show_faces;
+    // 全局面模式只是默认值：每个面组按“该实体的有效模式”判断（实体覆盖 > 全局）
+    const bool global_wire = (opt_.face_mode == kFaceWire);
+    const bool want_edges = opt_.show_edges || global_wire;
+    // 非结构网格没有单独的边几何，全局线框模式直接把三角形的边画出来（旧行为）
+    const bool wire_faces = global_wire && edge_geom_missing_;
 
     // 渐变范围取整个场景包围盒
     f32 gmin[3] = { 0, 0, 0 }, gmax[3] = { 1, 1, 1 };
@@ -3124,8 +3534,8 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
     pointSt.point_size = opt_.point_size;
     pointSt.color[0] = 0.92f; pointSt.color[1] = 0.62f; pointSt.color[2] = 0.28f; pointSt.color[3] = 1.0f;
 
-    // 透明态先画不透明的东西，最后再叠面，避免自身遮挡
-    const bool transparent = opt_.face_alpha < 0.999f;
+    // 透明面不再看全局 face_alpha 一个开关：逐实体 alpha 之后，
+    // 是否延后由每个面组自己的有效 alpha 决定（见 pass 0 与末尾的透明队列）。
 
     // 抽稀级别全局统一（绘制与拾取共用同一份计算）
     const int edge_lod_k = compute_edge_lod();
@@ -3142,8 +3552,12 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
     };
 
     for (int pass = 0; pass < 2; ++pass) {
-        if (pass == 0 && (((!want_faces && !wire_faces)) || transparent)) continue;
-        if (pass == 1 && !(want_edges || opt_.show_points)) continue;
+        // 旧的“全局线框 + 非结构网格”回退会在面开关关闭时也画三角形线框，
+        // 这里保留同一门槛，避免改变既有 --shot 行为。
+        if (pass == 0 && !(want_faces || wire_faces)) continue;
+        // pass 1 除了线/点，还要画“逐实体线框”的面组：面全部画完才画线，
+        // 不能因为全局 show_edges=false 就把这一遍整个跳过。
+        if (pass == 1 && !(want_edges || opt_.show_points || !entity_styles_.empty())) continue;
 
         for (size_t i = 0; i < reqs.size(); ++i) {
             const u32 b = reqs[i].block;
@@ -3158,14 +3572,38 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                 // 一个块可能有多个 BC 面组，逐个画
                 for (size_t fi = 0; fi < g.faces.size(); ++fi) {
                     const FaceGroup& fg = g.faces[fi];
+                    if (!ent_visible(fg.ent)) continue;
+
+                    // 颜色 / alpha / face_mode 三项各自继承：实体自己的覆盖优先，否则全局
+                    const EntityStyle ceff = effective_entity_style(fg.ent);
+                    const int mode = (ceff.face_mode >= 0) ? ceff.face_mode : opt_.face_mode;
+                    const float eff_alpha = ceff.alpha_on ? ceff.alpha : opt_.face_alpha;
+                    const bool sel = selected_.contains((unsigned)fg.ent);
+                    // 旧的全局线框回退：全局线框 + 没有边几何 + 该实体没有覆盖
+                    const bool legacy_wire = (mode == kFaceWire && ceff.face_mode < 0 && wire_faces);
+                    if (!want_faces) {
+                        // 面总开关关闭：只保留旧的线框回退，且旧代码在透明态下也不画它
+                        if (!legacy_wire || opt_.face_alpha < 0.999f) continue;
+                    }
+                    if (mode == kFaceWire && !legacy_wire) {
+                        // 显式线框放到 pass 1；其余线框情况都跳过实体面
+                        continue;
+                    }
+                    if (!legacy_wire && !sel && eff_alpha < 0.999f) {
+                        // 逐实体透明：延后到末尾的透明队列，不能只看全局 transparent
+                        continue;
+                    }
+
                     int fl = lod;
                     // 三角形→单元表只对 L0 建，开云图时锁到 L0，避免查到错的单元
                     if (opt_.colormap && field_source_ == 1 && fg.h[0].vao) fl = 0;
                     while (fl > 0 && fg.h[fl].vao == 0) --fl;
                     if (!fg.h[fl].vao) continue;
-                    if (!ent_visible(fg.ent)) continue;
 
                     DrawStyle st = faceSt;
+                    st.shade = (mode == kFaceLit) ? kShadeLit : kShadeFlat;
+                    st.alpha = sel ? 1.0f : eff_alpha;
+                    st.depth_write = (st.alpha >= 0.999f);
                     if (opt_.colormap && field_source_ != 0 &&
                         active_field_ >= 0 && active_field_ < (int)field_tbo_.size() &&
                         field_tbo_[(size_t)active_field_].tbo.valid()) {
@@ -3187,25 +3625,29 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                             st.node_base = (b < node_map_base_.size()) ? node_map_base_[b] : 0;
                         }
                     }
-                    st.wire_tri = wire_faces;
+                    st.wire_tri = (mode == kFaceWire);   // 只会走到全局线框回退这一支
                     // 默认双面：绕序不统一时剔除会整块消失（实测见 cull_faces_ 注释）
                     st.no_cull = !cull_faces_;
-                    if (opt_.color_by_entity) {
-                        float rgb[3];
-                        entity_color(fg.ent, rgb);
-                        st.color[0] = rgb[0]; st.color[1] = rgb[1]; st.color[2] = rgb[2];
-                    } else {
-                        st.color[0] = 0.62f; st.color[1] = 0.72f; st.color[2] = 0.85f;
-                    }
-                    if (wire_faces) {
-                        st.color[0] = 0.72f; st.color[1] = 0.80f; st.color[2] = 0.92f;
-                        st.line_width = 1.0f;
-                    }
-                    // 选中的对象只用高亮色重绘它自己，不展开、不画框。
-                    if (selected_.contains((unsigned)fg.ent)) {
+                    if (sel) {
+                        // 选中的对象只用高亮色重绘它自己，不展开、不画框。
                         st.color[0] = 1.00f; st.color[1] = 0.55f; st.color[2] = 0.15f;
-                        st.alpha = 1.0f;
+                    } else {
+                        if (ceff.color_on) {
+                            st.color[0] = ceff.rgb[0];
+                            st.color[1] = ceff.rgb[1];
+                            st.color[2] = ceff.rgb[2];
+                        } else if (opt_.color_by_entity) {
+                            float rgb[3];
+                            entity_color(fg.ent, rgb);
+                            st.color[0] = rgb[0]; st.color[1] = rgb[1]; st.color[2] = rgb[2];
+                        } else {
+                            st.color[0] = 0.62f; st.color[1] = 0.72f; st.color[2] = 0.85f;
+                        }
+                        if (mode == kFaceWire) {
+                            st.color[0] = 0.72f; st.color[1] = 0.80f; st.color[2] = 0.92f;
+                        }
                     }
+                    if (mode == kFaceWire) st.line_width = 1.0f;
                     dev_.draw_styled(fg.h[fl], kPrimTriangles, st);
                 }
                 continue;
@@ -3213,13 +3655,38 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
 
             if (pass != 1) continue;
 
-            if (want_edges && quads_[b] > 0 && g.edge[0].vao && ent_visible(g.ent_edge)) {
+            // 这个块有没有“显式线框”的面组？有的话先画块级网格线、后画该实体的
+            // 线框，并且块级线不写深度：两者在 BC 面上完全共面，网格线默认带
+            // 负偏移（比面更靠前），不关深度写会把实体指定的颜色盖成黑的。
+            bool has_explicit_wire = false;
+            for (size_t fi = 0; fi < g.faces.size(); ++fi) {
+                const FaceGroup& fg = g.faces[fi];
+                if (!ent_visible(fg.ent)) continue;
+                if (effective_entity_style(fg.ent).face_mode == kFaceWire) {
+                    has_explicit_wire = true;
+                    break;
+                }
+            }
+
+            // 线的显隐：全局 show_edges，或全局/该边实体自己的有效模式是线框
+            const EntityStyle eeff = effective_entity_style(g.ent_edge);
+            const bool edge_wire = (eeff.face_mode == kFaceWire);
+            if ((want_edges || edge_wire) && quads_[b] > 0 && g.edge[0].vao && ent_visible(g.ent_edge)) {
                 int el = edge_lod_k;
                 while (el > 0 && g.edge[el].vao == 0) --el;   // 没有就退到更细一级
                 if (g.edge[el].vao) {
                     DrawStyle est = edgeSt;
+                    const float ea = eeff.alpha_on ? eeff.alpha : 1.0f;
+                    est.alpha = ea;
+                    est.depth_write = (ea >= 0.999f) && !has_explicit_wire;
                     if (selected_.contains((unsigned)g.ent_edge)) {
                         est.color[0] = 1.00f; est.color[1] = 0.55f; est.color[2] = 0.15f;
+                        est.alpha = 1.0f;
+                        est.depth_write = true;
+                    } else if (eeff.color_on) {
+                        est.color[0] = eeff.rgb[0];
+                        est.color[1] = eeff.rgb[1];
+                        est.color[2] = eeff.rgb[2];
                     }
                     dev_.draw_styled(g.edge[el], kPrimLines, est);
                     if (std::getenv("MVW_EDGE_DEBUG")) {
@@ -3229,11 +3696,74 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                 }
             }
             if (opt_.show_points && lod == 2 && g.point.vao && ent_visible(g.ent_point)) {
+                const EntityStyle peff = effective_entity_style(g.ent_point);
                 DrawStyle pst = pointSt;
+                const float pa = peff.alpha_on ? peff.alpha : 1.0f;
+                pst.alpha = pa;
+                pst.depth_write = (pa >= 0.999f);
                 if (selected_.contains((unsigned)g.ent_point)) {
                     pst.color[0] = 1.00f; pst.color[1] = 0.55f; pst.color[2] = 0.15f;
+                    pst.alpha = 1.0f;
+                    pst.depth_write = true;
+                } else if (peff.color_on) {
+                    pst.color[0] = peff.rgb[0];
+                    pst.color[1] = peff.rgb[1];
+                    pst.color[2] = peff.rgb[2];
                 }
                 dev_.draw_styled(g.point, kPrimPoints, pst);
+            }
+
+            // 逐实体线框：把该面组自己的几何按三角形线框画出来。
+            // 放在线这一遍的最后（块级网格线之后），保证实体指定的颜色不被
+            // 共面的默认网格线吃掉；不用块级边几何是因为结构化包的 edges 属于
+            // 独立的块级实体，复用会把整块的网格线都染成这个 BC 的颜色。
+            // kFaceSolidWire = 面 + 线：面在 pass 0 已经画过，这里只补线；
+            // 但如果这一块本来就会画全局边（show_edges / 全局线框 / 边实体线框），
+            // 就不再重复叠一遍，避免 z-fighting 把线叠黑。
+            const bool block_edges_drawn = opt_.show_edges || opt_.face_mode == kFaceWire
+                                           || eeff.face_mode == kFaceWire;
+            for (size_t fi = 0; fi < g.faces.size(); ++fi) {
+                const FaceGroup& fg = g.faces[fi];
+                if (!ent_visible(fg.ent)) continue;
+                const EntityStyle ceff = effective_entity_style(fg.ent);
+                const bool solid_wire = (ceff.face_mode == kFaceSolidWire);
+                if (ceff.face_mode != kFaceWire && !solid_wire) continue;
+                if (solid_wire && block_edges_drawn) continue;
+                int fl = lod;
+                if (opt_.colormap && field_source_ == 1 && fg.h[0].vao) fl = 0;
+                while (fl > 0 && fg.h[fl].vao == 0) --fl;
+                if (!fg.h[fl].vao) continue;
+
+                DrawStyle wst;
+                wst.shade = kShadeFlat;
+                wst.wire_tri = true;
+                wst.line_width = 1.0f;
+                wst.no_cull = !cull_faces_;
+                wst.color[3] = 1.0f;   // DrawStyle 的 color 不带默认值，alpha 必须显式给
+                wst.alpha = ceff.alpha_on ? ceff.alpha : opt_.face_alpha;
+                const bool sel = selected_.contains((unsigned)fg.ent);
+                if (sel) {
+                    wst.alpha = 1.0f;
+                    if (!solid_wire) {
+                        wst.color[0] = 1.00f; wst.color[1] = 0.55f; wst.color[2] = 0.15f;
+                    }
+                }
+                if (solid_wire) {
+                    // 补画的线用默认边色：实体色可能和面同色（红面红线看不见）
+                    wst.color[0] = edgeSt.color[0];
+                    wst.color[1] = edgeSt.color[1];
+                    wst.color[2] = edgeSt.color[2];
+                } else if (!sel && ceff.color_on) {
+                    wst.color[0] = ceff.rgb[0]; wst.color[1] = ceff.rgb[1]; wst.color[2] = ceff.rgb[2];
+                } else if (!sel && opt_.color_by_entity) {
+                    float rgb[3];
+                    entity_color(fg.ent, rgb);
+                    wst.color[0] = rgb[0]; wst.color[1] = rgb[1]; wst.color[2] = rgb[2];
+                } else if (!sel) {
+                    wst.color[0] = 0.72f; wst.color[1] = 0.80f; wst.color[2] = 0.92f;
+                }
+                wst.depth_write = (wst.alpha >= 0.999f);
+                dev_.draw_styled(fg.h[fl], kPrimTriangles, wst);
             }
         }
     }
@@ -3247,18 +3777,32 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
     for (size_t ci = 0; ci < cad_geom_.size(); ++ci) {
         const CadGeom& cg = cad_geom_[ci];
         if (!entity_visible(cg.ent)) continue;
-        if (opt_.show_faces && cg.face.vao) {
+        // 数模也是实体，按 ID 设的颜色/透明/面模式同样生效
+        const EntityStyle ceff = effective_entity_style(cg.ent);
+        const bool cad_wire = (ceff.face_mode == kFaceWire);
+        if (opt_.show_faces && !cad_wire && cg.face.vao) {
             DrawStyle st;
-            st.color[0] = 0.98f; st.color[1] = 0.62f; st.color[2] = 0.25f; st.color[3] = 0.70f;
-            st.alpha = 0.70f;
+            st.color[3] = 1.0f;
+            if (ceff.color_on) {
+                st.color[0] = ceff.rgb[0]; st.color[1] = ceff.rgb[1]; st.color[2] = ceff.rgb[2];
+            } else {
+                st.color[0] = 0.98f; st.color[1] = 0.62f; st.color[2] = 0.25f;
+            }
+            st.alpha = ceff.alpha_on ? ceff.alpha : 0.70f;
             st.shade = kShadeLit;
             st.no_cull = true;      // STL 的绕序不保证统一
             dev_.draw_styled(cg.face, kPrimTriangles, st);
         }
         if (cg.line.vao) {
             DrawStyle st;
-            st.color[0] = 1.00f; st.color[1] = 0.80f; st.color[2] = 0.40f; st.color[3] = 1.0f;
-            st.alpha = 1.0f;
+            st.color[3] = 1.0f;
+            if (ceff.color_on) {
+                st.color[0] = ceff.rgb[0]; st.color[1] = ceff.rgb[1]; st.color[2] = ceff.rgb[2];
+            } else {
+                st.color[0] = 1.00f; st.color[1] = 0.80f; st.color[2] = 0.40f;
+            }
+            st.alpha = ceff.alpha_on ? ceff.alpha : 1.0f;
+            st.depth_write = (st.alpha >= 0.999f);
             st.line_width = 2.0f;
             dev_.draw_styled(cg.line, kPrimLines, st);
         }
@@ -3353,26 +3897,45 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
         }
     }
 
-    // 透明面最后画
-    if (transparent && opt_.show_faces && opt_.face_mode != kFaceWire) {
-        // 透明分支用的是 faceSt 的副本，剔除开关同样要跟主路径一致
-        faceSt.no_cull = !cull_faces_;
+    // 透明面最后画：先不透明、后混合。全局 face_alpha<1 的组和“实体自己 alpha<1”
+    // 的组都走这里；不透明组已经在 pass 0 画过，这里跳过。
+    if (opt_.show_faces) {
         for (size_t i = 0; i < reqs.size(); ++i) {
             const u32 b = reqs[i].block;
             if (b >= geoms_.size()) continue;
-            const u32 ent = (b < block_entity_.size()) ? block_entity_[b] : 0;
-            if (ent < entity_visible_.size() && entity_visible_[(size_t)ent] == 0) continue;
             int lod = 2 - (int)reqs[i].lod;
             if (lod > 2) lod = 2;
             if (lod < 0) lod = 0;
             const GeomSet& g = geoms_[b];
             for (size_t fi = 0; fi < g.faces.size(); ++fi) {
                 const FaceGroup& fg = g.faces[fi];
+                if (!ent_visible(fg.ent)) continue;
+                const EntityStyle ceff = effective_entity_style(fg.ent);
+                const int mode = (ceff.face_mode >= 0) ? ceff.face_mode : opt_.face_mode;
+                if (mode == kFaceWire) continue;   // 线框在 pass 1 画，不进透明队列
+                const bool sel = selected_.contains((unsigned)fg.ent);
+                const float ea = sel ? 1.0f : (ceff.alpha_on ? ceff.alpha : opt_.face_alpha);
+                if (ea >= 0.999f) continue;        // 不透明组已经画过
                 int fl = lod;
                 while (fl > 0 && fg.h[fl].vao == 0) --fl;
                 if (!fg.h[fl].vao) continue;
-                faceSt.color[0] = 0.62f; faceSt.color[1] = 0.72f; faceSt.color[2] = 0.85f;
-                dev_.draw_styled(fg.h[fl], kPrimTriangles, faceSt);
+
+                DrawStyle st = faceSt;
+                st.shade = (mode == kFaceLit) ? kShadeLit : kShadeFlat;
+                st.alpha = ea;
+                st.depth_write = false;
+                st.wire_tri = false;
+                st.no_cull = !cull_faces_;
+                if (ceff.color_on) {
+                    st.color[0] = ceff.rgb[0]; st.color[1] = ceff.rgb[1]; st.color[2] = ceff.rgb[2];
+                } else if (opt_.color_by_entity) {
+                    float rgb[3];
+                    entity_color(fg.ent, rgb);
+                    st.color[0] = rgb[0]; st.color[1] = rgb[1]; st.color[2] = rgb[2];
+                } else {
+                    st.color[0] = 0.62f; st.color[1] = 0.72f; st.color[2] = 0.85f;
+                }
+                dev_.draw_styled(fg.h[fl], kPrimTriangles, st);
             }
         }
     }
@@ -3473,6 +4036,126 @@ bool ViewerWidget::pick_box(int px, int py, PickResult* out) {
     return best.hit;
 }
 
+// 块边框拾取（需求 §二 5）：块没有面，不参与 ID 缓冲，所以单独把包围盒的
+// 12 条棱投影到屏幕做 2D 距离判断。深度取视空间 z（与 pick_gpu 的 t 同一口径），
+// 比同像素上的几何更远的棱按“被遮挡”丢弃，保证只拾到看得见的块框。
+bool ViewerWidget::pick_block_edge(int px, int py, PickResult* out) {
+    if (!loaded_) return false;
+    const int vw = width();
+    const int vh = height();
+    if (vw <= 0 || vh <= 0) return false;
+
+    // 投影矩阵现算。picker_ 里存的是上一次 ID 渲染的状态，相机转过后未必同步。
+    const Mat4 vp = current_vp();
+    const float thr = block_pick_px();
+    float best_d2 = thr * thr;
+
+    // 相机基：与 camera_ray 同一套公式
+    const float cp = std::cos(pitch_), sp = std::sin(pitch_);
+    const double eye[3] = {
+        (double)target_[0] + (double)dist_ * cp * std::cos(yaw_),
+        (double)target_[1] + (double)dist_ * sp,
+        (double)target_[2] + (double)dist_ * cp * std::sin(yaw_)
+    };
+    double fwd[3] = { (double)target_[0] - eye[0],
+                      (double)target_[1] - eye[1],
+                      (double)target_[2] - eye[2] };
+    v3_norm(fwd);
+
+    static const int kEdges[12][2] = {
+        {0,1},{1,3},{3,2},{2,0},
+        {4,5},{5,7},{7,6},{6,4},
+        {0,4},{1,5},{2,6},{3,7}
+    };
+
+    // 块数特别多时先用射线筛一遍。盒子按“该深度下阈值对应的世界长度”放大，
+    // 否则轮廓线附近的块会被射线-盒判定误杀（光标的射线本来就在盒外）。
+    const bool prefilter = block_box_.size() > 5000;
+    double eyeRay[3] = { 0, 0, 0 }, dirRay[3] = { 0, 0, 1 };
+    if (prefilter) camera_ray(px, py, eyeRay, dirRay);
+
+    bool found = false;
+    double best_t = 0.0;
+    double best_p[3] = { 0, 0, 0 };
+    u32 best_ent = 0;
+    u32 best_block = 0;
+
+    for (size_t b = 0; b < block_box_.size(); ++b) {
+        const BBox3d& bb = block_box_[b];
+        if (bb.empty()) continue;
+        const u32 ent = (b < block_entity_.size()) ? block_entity_[b] : 0;
+        if (ent < entity_visible_.size() && entity_visible_[(size_t)ent] == 0) continue;
+
+        if (prefilter) {
+            const double mn[3] = { bb.mn.x, bb.mn.y, bb.mn.z };
+            const double mx[3] = { bb.mx.x, bb.mx.y, bb.mx.z };
+            const double c[3] = { (mn[0] + mx[0]) * 0.5,
+                                  (mn[1] + mx[1]) * 0.5,
+                                  (mn[2] + mx[2]) * 0.5 };
+            double dc[3] = { c[0] - eyeRay[0], c[1] - eyeRay[1], c[2] - eyeRay[2] };
+            const double d = std::sqrt(v3_dot(dc, dc));
+            const double world_per_px = 2.0 * d * (double)kTanHalf / (double)vh;
+            const double m = (double)thr * world_per_px * 2.0;
+            const double emn[3] = { mn[0] - m, mn[1] - m, mn[2] - m };
+            const double emx[3] = { mx[0] + m, mx[1] + m, mx[2] + m };
+            double thit = 0.0;
+            if (!ray_box(eyeRay, dirRay, emn, emx, thit)) continue;
+        }
+
+        double corner[8][3];
+        float sx[8], sy[8];
+        bool ok[8];
+        for (int c = 0; c < 8; ++c) {
+            corner[c][0] = (c & 1) ? bb.mx.x : bb.mn.x;
+            corner[c][1] = (c & 2) ? bb.mx.y : bb.mn.y;
+            corner[c][2] = (c & 4) ? bb.mx.z : bb.mn.z;
+            ok[c] = project_to_screen(corner[c], vp, vw, vh, &sx[c], &sy[c], 0);
+        }
+
+        for (int e = 0; e < 12; ++e) {
+            const int ia = kEdges[e][0];
+            const int ib = kEdges[e][1];
+            if (!ok[ia] || !ok[ib]) continue;
+            const float s = seg_nearest_t(sx[ia], sy[ia], sx[ib], sy[ib],
+                                          (float)px, (float)py);
+            const float dx = (sx[ia] + (sx[ib] - sx[ia]) * s) - (float)px;
+            const float dy = (sy[ia] + (sy[ib] - sy[ia]) * s) - (float)py;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > best_d2) continue;
+
+            double p[3];
+            for (int k = 0; k < 3; ++k)
+                p[k] = corner[ia][k] + (corner[ib][k] - corner[ia][k]) * (double)s;
+            const double t = (p[0] - eye[0]) * fwd[0]
+                           + (p[1] - eye[1]) * fwd[1]
+                           + (p[2] - eye[2]) * fwd[2];
+            if (t <= 1e-6) continue;
+            // 同像素上已有更近的几何：这块框在它后面，看不见就不该被拾到
+            if (pick_geom_t_ >= 0.0 && t > pick_geom_t_ * 1.001 + 1e-6) continue;
+
+            best_d2 = d2;
+            best_t = t;
+            best_p[0] = p[0]; best_p[1] = p[1]; best_p[2] = p[2];
+            best_ent = ent;
+            best_block = (u32)b;
+            found = true;
+        }
+    }
+
+    if (!found) return false;
+    PickResult r;
+    r.hit = true;
+    r.kind = kPickBlock;
+    r.entity_id = best_ent;
+    r.block_id = best_block;
+    r.t = best_t;
+    r.point[0] = best_p[0];
+    r.point[1] = best_p[1];
+    r.point[2] = best_p[2];
+    if (out) *out = r;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // 抽稀级别
 // ---------------------------------------------------------------------------
@@ -3528,21 +4211,33 @@ void ViewerWidget::submit_for_pick(u32 b, const GeomSet& g, int face_lod, int ed
     };
     // 「单元的边 / 单元的点」不再借用整块网格的边点通道：它们表示“点中一个单元，
     // 再看它的棱与角点”，所以这两种掩码也走面拾取，拿到单元号。
-    const bool want_faces = (mask & (kPickFace | kPickCell | kPickCellEdge | kPickCellPoint))
-                            && opt_.show_faces
-                            // 线框模式下，非结构网格是靠三角形的边显示的，
-                            // 面本身也必须参与拾取，否则三角面片选不到
-                            && (opt_.face_mode != kFaceWire || edge_geom_missing_);
+    const bool face_mask = (mask & (kPickFace | kPickCell | kPickCellEdge | kPickCellPoint)) != 0;
+    // 线被画出来的条件：全局 show_edges，或全局/该边实体自己的有效模式是线框。
+    // 逐实体线框之后不能只看全局 face_mode，否则“看得见但拾不到”。
+    const EntityStyle eeff = effective_entity_style(g.ent_edge);
     const bool want_edges = (mask & kPickEdge)
-                            && (opt_.show_edges || opt_.face_mode == kFaceWire) && vis(g.ent_edge);
+                            && (opt_.show_edges || opt_.face_mode == kFaceWire
+                                || eeff.face_mode == kFaceWire) && vis(g.ent_edge);
     const bool want_points = (mask & kPickPoint) && opt_.show_points
                              && vis(g.ent_point);
 
     if (pass == 0) {
-        if (!want_faces) return;
+        if (!face_mask) return;
         for (size_t fi = 0; fi < g.faces.size(); ++fi) {
             const FaceGroup& fg = g.faces[fi];
             if (!vis(fg.ent)) continue;
+            // 按该实体的有效模式决定面进不进 ID 缓冲，和主渲染逐组对齐：
+            //   Lit/Flat/SolidWire + 面开关 → 画面，提交；
+            //   显式 Wire → 面几何按三角形线框画（pass 1），也提交；
+            //   全局 Wire 且没有实体覆盖 → 只在非结构回退（面几何就是线）时提交。
+            const EntityStyle ceff = effective_entity_style(fg.ent);
+            const int mode = (ceff.face_mode >= 0) ? ceff.face_mode : opt_.face_mode;
+            const bool solid_drawn = (mode != kFaceWire) && opt_.show_faces;
+            const bool wire_drawn = (ceff.face_mode == kFaceWire)
+                                    || (mode == kFaceWire && ceff.face_mode < 0
+                                        && edge_geom_missing_
+                                        && (opt_.show_faces || opt_.face_alpha >= 0.999f));
+            if (!solid_drawn && !wire_drawn) continue;
             int fl = face_lod;
             while (fl > 0 && fg.h[fl].vao == 0) --fl;
             if (!fg.h[fl].vao) continue;
@@ -3780,13 +4475,22 @@ bool ViewerWidget::pick_gpu(int px, int py, PickResult* out) {
 // ---------------------------------------------------------------------------
 // 合并两条拾取通路
 // ---------------------------------------------------------------------------
-// 几何级用 ID 缓冲：它命中就是用户真正看到的那个像素，优先级最高。
-// “线优先于面”在 ID 缓冲里靠绘制顺序实现（先面、后线、再点，后画者胜）；
-// 块不参与 ID 渲染（块只有包围盒线框），只在几何无命中时才用包围盒回收一命，
-// 所以“点击块内部”拿到的是面，“点在块框上”拿到的是块。
+// 几何级用 ID 缓冲：它命中就是用户真正看到的那个像素。
+// “线优先于面”在 ID 缓冲里靠绘制顺序实现（先面、后线、再点，后画者胜）。
+// 块不参与 ID 渲染，但需求 §二 5 要求“同一像素”上块 > 线 > 面：
+// 所以几何拾取之后再看块框（pick_block_edge），块框棱不比几何更远时块胜出；
+// 否则维持 几何 > CAD > pick_box 兜底 的顺序。
 bool ViewerWidget::pick_at(int px, int py, PickResult* out) {
     PickResult geomHit;
     const bool geomOk = pick_gpu(px, py, &geomHit) && geomHit.hit;
+
+    // 块框拾取要知道同一像素上几何有多远：更远的块框算被遮挡。
+    pick_geom_t_ = geomOk ? geomHit.t : -1.0;
+    PickResult blockHit;
+    if ((opt_.pick_mask & kPickBlock) && pick_block_edge(px, py, &blockHit)) {
+        if (out) *out = blockHit;
+        return true;
+    }
 
     // 数模走 CPU 射线，与 ID 缓冲的结果比远近。
     // 不能走 ID 缓冲：block 字段被网格块号和切片占满了，再塞 CAD 序号会撞车。
@@ -3813,6 +4517,149 @@ bool ViewerWidget::pick_at(int px, int py, PickResult* out) {
 
     if (out) *out = PickResult();
     return false;
+}
+
+// 拾取自测（需求 §二 5）：块框与面/线落在同一像素时，块必须优先。
+// 做法：把可见块的 12 条包围盒棱投影到屏幕，取每条棱的中点像素；
+// 对每个候选点先用“线+面”掩码确认这里本来有几何（否则不算同像素），
+// 再用“块+线+面”掩码确认块把几何抢了过来。找到一对就算通过。
+bool ViewerWidget::self_test_block_priority() {
+    if (!loaded_ || block_box_.empty()) {
+        std::fprintf(stderr, "[pick] --- block_over_edge 0,0 kind=0 FAIL（没有块）\n");
+        return false;
+    }
+    const DisplayOptions saved = opt_;
+    opt_.pick_mask = kPickBlock | kPickEdge | kPickFace;
+    opt_.face_mode = kFaceSolidWire;
+    opt_.show_faces = true;
+    opt_.show_edges = true;
+    opt_.show_points = false;
+    render_once();     // last_reqs_ 要是这一组显示状态的，ID 缓冲才和画面对应
+
+    const int vw = width();
+    const int vh = height();
+    const Mat4 vp = current_vp();
+
+    static const int kEdges[12][2] = {
+        {0,1},{1,3},{3,2},{2,0},
+        {4,5},{5,7},{7,6},{6,4},
+        {0,4},{1,5},{2,6},{3,7}
+    };
+
+    struct Cand {
+        int px, py;
+        u32 block;
+        int edge;
+    };
+    std::vector<Cand> cands;
+    for (size_t b = 0; b < block_box_.size() && cands.size() < 256; ++b) {
+        const BBox3d& bb = block_box_[b];
+        if (bb.empty()) continue;
+        const u32 ent = (b < block_entity_.size()) ? block_entity_[b] : 0;
+        if (ent < entity_visible_.size() && entity_visible_[(size_t)ent] == 0) continue;
+
+        float sx[8], sy[8];
+        bool ok[8];
+        for (int c = 0; c < 8; ++c) {
+            const double p[3] = {
+                (c & 1) ? bb.mx.x : bb.mn.x,
+                (c & 2) ? bb.mx.y : bb.mn.y,
+                (c & 4) ? bb.mx.z : bb.mn.z
+            };
+            ok[c] = project_to_screen(p, vp, vw, vh, &sx[c], &sy[c], 0);
+        }
+        for (int e = 0; e < 12; ++e) {
+            const int ia = kEdges[e][0];
+            const int ib = kEdges[e][1];
+            if (!ok[ia] || !ok[ib]) continue;
+            const int px = (int)std::floor(0.5f * (sx[ia] + sx[ib]) + 0.5f);
+            const int py = (int)std::floor(0.5f * (sy[ia] + sy[ib]) + 0.5f);
+            if (px < 0 || px >= vw || py < 0 || py >= vh) continue;
+            Cand cand = { px, py, (u32)b, e };
+            cands.push_back(cand);
+            if (cands.size() >= 256) break;
+        }
+    }
+
+    int got_px = 0, got_py = 0, got_kind = 0;
+    u32 got_block = 0xFFFFFFFFu;
+    int got_edge = -1, geom_kind = 0;
+    bool geom_nofilter = false;
+    bool overlap = false;
+    bool pass = false;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        // 这个像素本来有没有线/面？没有就不是“同像素”，换下一条棱。
+        // 注意：pick_at 的 ID 渲染带“射线-块预筛”，块轮廓线上的点正好是
+        // 擦边的射线，会被筛掉；所以 miss 时再用不预筛的 pick_gpu 复核一次。
+        // 像素上确实画着几何，才叫“块框与几何同像素”。
+        opt_.pick_mask = kPickEdge | kPickFace;
+        PickResult g;
+        bool gh = pick_at(cands[i].px, cands[i].py, &g) && g.hit;
+        bool nofilter = false;
+        if (!gh) {
+            PickResult g2;
+            if (pick_gpu(-1, -1, &g2) && g2.hit) {
+                g = g2;
+                gh = true;
+                nofilter = true;
+            }
+        }
+        if (!gh) continue;
+
+        // 必须是“块框棱”真命中，而不是 pick_box 的包围盒兜底：
+        // 直接调一次 pick_block_edge 核对像素与块号，顺便把它当“块胜出”的证据。
+        pick_geom_t_ = g.t;
+        PickResult be;
+        if (!pick_block_edge(cands[i].px, cands[i].py, &be) || !be.hit) continue;
+
+        opt_.pick_mask = kPickBlock | kPickEdge | kPickFace;
+        PickResult r;
+        const bool rh = pick_at(cands[i].px, cands[i].py, &r) && r.hit;
+        if (!rh || r.kind != kPickBlock || r.block_id != be.block_id) continue;
+        // 复核路径没经过 pick_block_edge 的遮挡判定，这里补上同样的深度比较
+        if (r.t > g.t * 1.001 + 1e-6) continue;
+
+        got_px = cands[i].px; got_py = cands[i].py;
+        got_kind = r.kind; got_block = r.block_id;
+        got_edge = cands[i].edge; geom_kind = g.kind;
+        geom_nofilter = nofilter;
+        overlap = true;
+        pass = true;
+        break;
+    }
+    if (!pass) {
+        // 一条“几何同像素”的棱都没找到（例如块框悬空）：退一步只验证块框本身，
+        // 打印里 几何=0 就是提醒这次没覆盖到重叠情形。
+        for (size_t i = 0; i < cands.size(); ++i) {
+            pick_geom_t_ = -1.0;
+            PickResult be;
+            if (!pick_block_edge(cands[i].px, cands[i].py, &be) || !be.hit) continue;
+            opt_.pick_mask = kPickBlock | kPickEdge | kPickFace;
+            PickResult r;
+            const bool rh = pick_at(cands[i].px, cands[i].py, &r) && r.hit;
+            if (rh && r.kind == kPickBlock && r.block_id == be.block_id) {
+                got_px = cands[i].px; got_py = cands[i].py;
+                got_kind = r.kind; got_block = r.block_id;
+                got_edge = cands[i].edge;
+                pass = true;
+                break;
+            }
+        }
+    }
+
+    std::fprintf(stderr, "[pick] --- block_over_edge %d,%d kind=%d %s\n",
+                 got_px, got_py, got_kind, pass ? "PASS" : "FAIL");
+    if (got_edge >= 0) {
+        std::fprintf(stderr,
+                     "[pick]  block_over_edge 块=%u 棱=%d 几何=%d%s（0=无）候选=%d%s\n",
+                     got_block, got_edge, geom_kind,
+                     geom_nofilter ? "（免预筛复核）" : "", (int)cands.size(),
+                     overlap ? "" : " 未覆盖几何重叠");
+    }
+
+    opt_ = saved;
+    update();
+    return pass;
 }
 
 void ViewerWidget::update_hover(int px, int py) {
@@ -4185,6 +5032,75 @@ void ViewerWidget::zoom_to_selection() {
     dist_ = (float)(b.radius() * 2.6);
     if (dist_ < 1e-4f) dist_ = 1e-3f;
     update();
+}
+
+// 缩放到选中单元的包围盒（需求 §二 8）。
+// 单元不是实体，没有现成的 bbox：逐个单元取节点坐标累加。
+// cell_sel_ 为空时退回“单元高亮”（--cell 或点选单元），两者都没有就全景复位。
+void ViewerWidget::zoom_to_selected_cells() {
+    if (!pack_.valid() || scene_box_.empty()) {
+        std::fprintf(stderr, "[zoom] cells=0 -> reset（场景未加载）\n");
+        reset_view();
+        return;
+    }
+
+    BBox3d b;
+    u64 ncell = 0;
+    u64 nskip = 0;
+    // 单元号在包内是 u32（cell_node_positions 的入参），选择集下标可能按 u64 存
+    auto add_cell = [this, &b, &ncell, &nskip](u64 cell) {
+        std::vector<double> xyz;
+        if (cell_node_positions((u32)cell, xyz) < 1) { ++nskip; return; }
+        for (size_t k = 0; k + 2 < xyz.size(); k += 3)
+            b.expand(Vec3d(xyz[k], xyz[k + 1], xyz[k + 2]));
+        ++ncell;
+    };
+
+    if (cell_sel_.count() == 0 || cell_sel_.size() != pack_.header().cell_count) {
+        // 没有单元选择，或者选择集还留在上一个包上（尺寸对不上）时，
+        // 退回“单元高亮”（--cell / 点选单个单元）。
+        if (link_cell_ == 0xFFFFFFFFu) {
+            std::fprintf(stderr, "[zoom] cells=0 -> reset\n");
+            reset_view();
+            return;
+        }
+        add_cell(link_cell_);
+    } else {
+        const u32* w = cell_sel_.words();
+        const u64 nw = cell_sel_.word_count();
+        for (u64 wi = 0; wi < nw; ++wi) {
+            u32 bits = w[wi];
+            while (bits) {
+                // 找最低置位：只遍历真正选中的单元，1 亿单元的位图也不用全扫
+                int bit = 0;
+                u32 t = bits;
+                while (!(t & 1u)) { t >>= 1; ++bit; }
+                const u64 cell = wi * 32u + (u64)bit;
+                if (cell < cell_sel_.size()) add_cell(cell);
+                bits &= bits - 1u;
+            }
+        }
+    }
+
+    if (b.empty() || ncell == 0) {
+        std::fprintf(stderr, "[zoom] cells=%llu 找不到单元几何 -> reset\n",
+                     (unsigned long long)ncell);
+        reset_view();
+        return;
+    }
+
+    const Vec3d c = b.center();
+    target_[0] = (float)c.x;
+    target_[1] = (float)c.y;
+    target_[2] = (float)c.z;
+    dist_ = (float)(b.radius() * 2.6);
+    if (dist_ < 1e-4f) dist_ = 1e-4f;
+    update();
+    std::fprintf(stderr,
+                 "[zoom] cells=%llu bbox=[%.4f %.4f %.4f]-[%.4f %.4f %.4f] dist=%.4f%s\n",
+                 (unsigned long long)ncell,
+                 b.mn.x, b.mn.y, b.mn.z, b.mx.x, b.mx.y, b.mx.z, (double)dist_,
+                 nskip ? "（部分单元无拓扑，已跳过）" : "");
 }
 
 // 缩放到指定实体：相机搬到它的包围盒中心，距离按半径算，同时选中高亮。

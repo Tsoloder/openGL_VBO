@@ -1030,39 +1030,68 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
         }
 
         // ---- 单元质量场（可选，MVW_QUALITY=0 关闭）----
-        // 只有「调用方给了显式 cell_offsets / cell_nodes」时才算：
-        // 体积/畸变/雅可比都依赖单元角点的固定局部顺序（CGNS 顺序），
-        // 只有这条路径保证得了。
-        //   - 结构化索引空间（sgrid）：没有单元表，连接全靠 (i,j,k) 算术推；
+        // 两条路径都写同一组名字，数值口径共用 quality.cpp 的单单元公式：
+        //   - 结构化索引空间（sgrid）：按本次打包调用的局部单元尺寸 snx/sny/snz
+        //     与节点坐标取 8 个角点，角点顺序与查看器结构化分支一致。多 Zone 在
+        //     CGNS 读取层已 materialize 成显式单元表，不会走到这里；分块（sbase）
+        //     只影响拓扑记录，不影响单元的全局编号。
+        //   - 显式 cell_offsets / cell_nodes：CGNS 非结构 / 多面体。
         //   - 从面表反推（derive_cell_faces）：只建了「单元 → 面」的 CSR，
-        //     一个单元的节点是按它所含面的数量拼起来的，没有固定顺序；
-        // 这两条路径都拿不到可用于面表的局部节点顺序，所以不算，也不写空场。
+        //     一个单元的节点是按它所含面的数量拼起来的，没有固定顺序，不算。
         // 名字带 __ 前缀是约定：这些是查看器派生出来的量，不是求解器输出的
         // 物理场，但会出现在变量下拉框里，属于预期行为。
         bool want_quality = true;
         if (const char* e = std::getenv("MVW_QUALITY")) {
             if (e[0] == '0') want_quality = false;
         }
-        if (want_quality && !sgrid && extras->cell_offsets && extras->cell_nodes &&
-            extras->cell_offsets->size() == (size_t)ncell + 1 &&
-            (u64)extras->cell_nodes->size() >= (u64)(*extras->cell_offsets)[ncell]) {
-            CellQualityFlags qflags;
-            CellQuality q;
-            const Status qs = compute_cell_quality(*extras->cell_offsets,
-                                                   *extras->cell_nodes,
-                                                   mesh.points, qflags, q);
-            if (qs != kOk) {
-                log_warn("单元质量计算失败(%s)，跳过 __volume/__aspect/__skew/__jacobian",
-                         status_name(qs));
-            } else {
-                st = add_one("__volume", kAssocCell, q.volume);
-                if (st != kOk) return st;
-                st = add_one("__aspect", kAssocCell, q.aspect);
-                if (st != kOk) return st;
-                st = add_one("__skew", kAssocCell, q.skew);
-                if (st != kOk) return st;
-                st = add_one("__jacobian", kAssocCell, q.jacobian);
-                if (st != kOk) return st;
+        if (want_quality) {
+            const u32 qmax = quality_max_cells();
+            if ((u64)ncell > (u64)qmax) {
+                log_warn("单元数 %llu 超过质量场上限 %u（MVW_QUALITY_MAX_CELLS 可调），"
+                         "跳过 __volume/__aspect/__skew/__jacobian",
+                         (unsigned long long)ncell, qmax);
+            } else if (sgrid) {
+                CellQualityFlags qflags;
+                CellQuality q;
+                const Status qs = compute_structured_quality(snx, sny, snz, spoints, 3,
+                                                             qflags, q);
+                if (qs != kOk) {
+                    log_warn("结构化单元质量计算失败(%s)，跳过 "
+                             "__volume/__aspect/__skew/__jacobian",
+                             status_name(qs));
+                } else {
+                    st = add_one("__volume", kAssocCell, q.volume);
+                    if (st != kOk) return st;
+                    st = add_one("__aspect", kAssocCell, q.aspect);
+                    if (st != kOk) return st;
+                    st = add_one("__skew", kAssocCell, q.skew);
+                    if (st != kOk) return st;
+                    st = add_one("__jacobian", kAssocCell, q.jacobian);
+                    if (st != kOk) return st;
+                }
+            } else if (extras->cell_offsets && extras->cell_nodes &&
+                       extras->cell_offsets->size() == (size_t)ncell + 1 &&
+                       (u64)extras->cell_nodes->size() >=
+                           (u64)(*extras->cell_offsets)[ncell]) {
+                CellQualityFlags qflags;
+                CellQuality q;
+                const Status qs = compute_cell_quality(*extras->cell_offsets,
+                                                       *extras->cell_nodes,
+                                                       mesh.points, qflags, q);
+                if (qs != kOk) {
+                    log_warn("单元质量计算失败(%s)，跳过 "
+                             "__volume/__aspect/__skew/__jacobian",
+                             status_name(qs));
+                } else {
+                    st = add_one("__volume", kAssocCell, q.volume);
+                    if (st != kOk) return st;
+                    st = add_one("__aspect", kAssocCell, q.aspect);
+                    if (st != kOk) return st;
+                    st = add_one("__skew", kAssocCell, q.skew);
+                    if (st != kOk) return st;
+                    st = add_one("__jacobian", kAssocCell, q.jacobian);
+                    if (st != kOk) return st;
+                }
             }
         }
     }

@@ -44,4 +44,30 @@ Status compute_cell_quality(const std::vector<u32>& cell_offsets,
                             const CellQualityFlags& flags,
                             CellQuality& out);
 
+// 质量场的默认单元数上限。超过时调用方应跳过并告警，不要静默截断。
+const u32 kQualityMaxCells = 20000000u;
+
+// 上限的运行时取值：环境变量 MVW_QUALITY_MAX_CELLS 可覆盖 kQualityMaxCells。
+// 未设置或不是正整数时返回默认值。
+u32 quality_max_cells();
+
+// 结构化索引空间下的单元质量（CGNS structured Zone / 合成 hex 网格）。
+//   nx, ny, nz : 单元数（不是节点数）
+//   points     : 节点坐标，节点数 = (nx+1)*(ny+1)*(nz+1)，i 最快
+//   stride     : 每个节点在 points 里占的 f64 个数（>= 3，通常为 3）
+//
+// 单元号 = (k*ny + j)*nx + i。角点顺序与查看器的结构化分支一致：
+//   l0, l0+1, l0+1+ni, l0+ni, l0+ni*nj, l0+1+ni*nj,
+//   l0+1+ni+ni*nj, l0+ni+ni*nj
+// 其中 ni = nx+1, nj = ny+1, l0 = (k*nj + j)*ni + i，对应 CGNS 六面体的
+// 8 节点局部顺序，因此可以和非结构路径共用同一套单单元公式。
+//
+// 输出向量长度 = nx*ny*nz；任一维为 0 时输出空数组并返回 kOk。
+// 本函数不做规模截断：调用方按 kQualityMaxCells 自行限制，并保证 points
+// 覆盖全部节点。
+Status compute_structured_quality(u32 nx, u32 ny, u32 nz,
+                                  const f64* points, u32 stride,
+                                  const CellQualityFlags& flags,
+                                  CellQuality& out);
+
 } // namespace mvw

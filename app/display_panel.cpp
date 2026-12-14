@@ -235,12 +235,14 @@ void DisplayPanel::build_ui() {
     QVBoxLayout* lView = new QVBoxLayout(gView);
     QPushButton* bt_reset = new QPushButton(QString::fromUtf8("全景复位 (R)"), gView);
     QPushButton* bt_zoom  = new QPushButton(QString::fromUtf8("缩放到选中 (F)"), gView);
+    QPushButton* bt_zoom_cells = new QPushButton(QString::fromUtf8("缩放到选中单元"), gView);
     QPushButton* bt_all   = new QPushButton(QString::fromUtf8("全选 (Ctrl+A)"), gView);
     QPushButton* bt_clear = new QPushButton(QString::fromUtf8("清空选择 (Esc)"), gView);
     QPushButton* bt_pivot = new QPushButton(QString::fromUtf8("原点 = 选中中心"), gView);
     QPushButton* bt_pivot_center = new QPushButton(QString::fromUtf8("原点 = 场景中心"), gView);
     lView->addWidget(bt_reset);
     lView->addWidget(bt_zoom);
+    lView->addWidget(bt_zoom_cells);
     lView->addWidget(bt_all);
     lView->addWidget(bt_clear);
     lView->addWidget(bt_pivot);
@@ -303,6 +305,9 @@ void DisplayPanel::build_ui() {
     });
     connect(bt_zoom, &QPushButton::clicked, this, [this]() {
         if (view_) view_->zoom_to_selection();
+    });
+    connect(bt_zoom_cells, &QPushButton::clicked, this, [this]() {
+        if (view_) view_->zoom_to_selected_cells();
     });
     connect(bt_all, &QPushButton::clicked, this, [this]() {
         if (view_) view_->select_all();

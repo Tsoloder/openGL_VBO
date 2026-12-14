@@ -28,6 +28,9 @@
 #include <sys/types.h>
 #endif
 
+// src/io/cgns.cpp 内部的 1 基 → 0 基节点号转换，单独声明以便覆盖边界值
+namespace mvw { u32 cgns_node_index(i64 v, u64 npt); }
+
 using namespace mvw;
 
 static int g_pass = 0;
@@ -1148,6 +1151,136 @@ static void test_cell_quality() {
 }
 
 // ---------------------------------------------------------------------------
+// 结构化索引空间的质量场：角点顺序必须与「逐单元显式 8 节点表」一致
+// ---------------------------------------------------------------------------
+static void test_structured_quality() {
+    std::printf("[quality-structured]\n");
+
+    const u32 nx = 3, ny = 3, nz = 2;
+    const u32 ni = nx + 1, nj = ny + 1, nk = nz + 1;
+    // 弯曲网格：偏离规则格，避免所有单元都退化成同一个立方体
+    std::vector<f64> pts((size_t)ni * nj * nk * 3);
+    for (u32 k = 0; k < nk; ++k)
+        for (u32 j = 0; j < nj; ++j)
+            for (u32 i = 0; i < ni; ++i) {
+                const size_t v = ((size_t)k * nj + j) * ni + i;
+                pts[v * 3 + 0] = (f64)i + 0.20 * std::sin(0.7 * j + 0.35 * k);
+                pts[v * 3 + 1] = (f64)j + 0.15 * std::cos(0.5 * i + 0.40 * k);
+                pts[v * 3 + 2] = (f64)k * 0.8 + 0.10 * std::sin(0.9 * i + 0.6 * j);
+            }
+
+    CellQualityFlags flags;
+    CellQuality q;
+    CHECK_EQ(compute_structured_quality(nx, ny, nz, pts.data(), 3, flags, q), (int)kOk);
+
+    const size_t ncell = (size_t)nx * ny * nz;
+    CHECK_EQ(q.volume.size(), ncell);
+    CHECK_EQ(q.aspect.size(), ncell);
+    CHECK_EQ(q.skew.size(), ncell);
+    CHECK_EQ(q.jacobian.size(), ncell);
+
+    // 与显式 8 节点表（角点顺序取自查看器结构化分支）逐单元对照
+    std::vector<u32> off;
+    std::vector<u32> nodes;
+    off.push_back(0);
+    for (u32 k = 0; k < nz; ++k)
+        for (u32 j = 0; j < ny; ++j)
+            for (u32 i = 0; i < nx; ++i) {
+                const u32 l0 = (k * nj + j) * ni + i;
+                const u32 li[8] = {
+                    l0, l0 + 1, l0 + 1 + ni, l0 + ni,
+                    l0 + ni * nj, l0 + 1 + ni * nj,
+                    l0 + 1 + ni + ni * nj, l0 + ni + ni * nj
+                };
+                for (int a = 0; a < 8; ++a) nodes.push_back(li[a]);
+                off.push_back((u32)nodes.size());
+            }
+
+    CellQuality qe;
+    CHECK_EQ(compute_cell_quality(off, nodes, pts, flags, qe), (int)kOk);
+    CHECK_EQ(qe.volume.size(), ncell);
+
+    bool all_finite = true;
+    bool all_positive = true;
+    size_t vol_mismatch = 0;
+    for (size_t c = 0; c < ncell && c < q.volume.size() && c < q.aspect.size() &&
+                       c < q.skew.size() && c < q.jacobian.size(); ++c) {
+        if (!std::isfinite((double)q.volume[c]) || !std::isfinite((double)q.aspect[c]) ||
+            !std::isfinite((double)q.skew[c]) || !std::isfinite((double)q.jacobian[c]))
+            all_finite = false;
+        if (!(q.volume[c] > 0.0f)) all_positive = false;
+        if (c < qe.volume.size() && !near_rel(q.volume[c], qe.volume[c], 1e-9))
+            ++vol_mismatch;
+    }
+    if (ncell > 0 && q.volume.size() == ncell)
+        std::printf("  structured cells=%zu vol0=%.6f vol_last=%.6f\n",
+                    ncell, (double)q.volume[0], (double)q.volume[ncell - 1]);
+    CHECK(all_finite);
+    CHECK(all_positive);
+    CHECK_EQ(vol_mismatch, 0u);
+
+    // 带额外分量的 stride：第 4 个分量是垃圾值，不应影响结果
+    {
+        std::vector<f64> pts4((size_t)ni * nj * nk * 4);
+        for (size_t v = 0; v < (size_t)ni * nj * nk; ++v) {
+            pts4[v * 4 + 0] = pts[v * 3 + 0];
+            pts4[v * 4 + 1] = pts[v * 3 + 1];
+            pts4[v * 4 + 2] = pts[v * 3 + 2];
+            pts4[v * 4 + 3] = 12345.0;
+        }
+        CellQuality q4;
+        CHECK_EQ(compute_structured_quality(nx, ny, nz, pts4.data(), 4, flags, q4),
+                 (int)kOk);
+        size_t bad = 0;
+        for (size_t c = 0; c < ncell && c < q4.volume.size(); ++c)
+            if (!near_rel(q4.volume[c], q.volume[c], 1e-12)) ++bad;
+        CHECK_EQ(bad, 0u);
+    }
+
+    // 退化：单层网格（nz=1）体积为 0，四项不能出现 NaN
+    {
+        const u32 fx = 2, fy = 2, fz = 1;
+        const u32 fni = fx + 1, fnj = fy + 1;
+        std::vector<f64> flat((size_t)fni * fnj * (fz + 1) * 3);
+        for (u32 j = 0; j < fnj; ++j)
+            for (u32 i = 0; i < fni; ++i)
+                for (u32 k = 0; k <= fz; ++k) {
+                    const size_t v = ((size_t)k * fnj + j) * fni + i;
+                    flat[v * 3 + 0] = (f64)i;
+                    flat[v * 3 + 1] = (f64)j;
+                    flat[v * 3 + 2] = 0.0;
+                }
+        CellQuality qf;
+        CHECK_EQ(compute_structured_quality(fx, fy, fz, flat.data(), 3, flags, qf),
+                 (int)kOk);
+        CHECK_EQ(qf.volume.size(), (size_t)fx * fy * fz);
+        bool ok = qf.volume.size() == (size_t)fx * fy * fz;
+        for (size_t c = 0; c < qf.volume.size() && c < qf.aspect.size() &&
+                           c < qf.skew.size() && c < qf.jacobian.size(); ++c) {
+            if (!std::isfinite((double)qf.volume[c]) ||
+                !std::isfinite((double)qf.aspect[c]) ||
+                !std::isfinite((double)qf.skew[c]) ||
+                !std::isfinite((double)qf.jacobian[c])) ok = false;
+            if (qf.volume[c] != 0.0f || qf.aspect[c] != 0.0f) ok = false;
+        }
+        CHECK(ok);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CGNS 节点号是 1 基：合法区间 1..npt，最后一个节点不能被当成越界
+// ---------------------------------------------------------------------------
+static void test_cgns_node_index() {
+    std::printf("[cgns-node-index]\n");
+    const u64 npt = 729;
+    CHECK_EQ(cgns_node_index(1, npt), 0u);                       // 第一个节点
+    CHECK_EQ(cgns_node_index((i64)npt, npt), npt - 1);           // 最后一个节点
+    CHECK_EQ(cgns_node_index((i64)npt + 1, npt), 0u);            // 越界
+    CHECK_EQ(cgns_node_index(0, npt), 0u);                       // 0 不是合法值
+    CHECK_EQ(cgns_node_index(-1, npt), 0u);
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     setvbuf(stdout, 0, _IONBF, 0);   // 崩溃时也能看到最后跑到哪一项
     std::printf("=== meshview core tests ===\n");
@@ -1167,6 +1300,8 @@ int main() {
     test_cgns_poly();
     test_field_and_cell_topo();
     test_cell_quality();
+    test_structured_quality();
+    test_cgns_node_index();
 
     std::printf("----------------------------\n");
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);

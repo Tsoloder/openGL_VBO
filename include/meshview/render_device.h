@@ -175,6 +175,12 @@ public:
     bool create_tbo(const void* data, u64 bytes, gl::GLenum fmt, Tbo& out);
     void destroy_tbo(Tbo& t);
 
+    // 就地更新 TBO 的一段（局部改场值，不重建纹理）。
+    // create_tbo 结束时缓冲是解绑的，所以这里自己重新绑定。
+    // t.buf==0 / data==0 / bytes==0 / 越界 一律返回 false，不碰 GL。
+    // 调用时必须已有当前上下文。
+    bool update_tbo(Tbo& t, const void* data, u64 bytes, u64 offset);
+
     // 耗时统计（毫秒），由宿主每帧读取
     f64 last_frame_ms() const { return last_frame_ms_; }
 

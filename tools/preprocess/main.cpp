@@ -14,6 +14,7 @@
 #include "meshview/edge_lines.h"
 #include "meshview/import_openfoam.h"
 #include "meshview/import_cgns.h"
+#include "meshview/quality.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -826,6 +827,51 @@ int main(int argc, char** argv) {
             if (st != kOk) {
                 std::printf("温度场写入失败: %s\n", status_name(st));
                 return 1;
+            }
+        }
+    }
+
+    // ---- 单元质量场（结构化合成网格同样生成，命名与 CGNS/非结构路径一致）----
+    // 和物理场（pressure/temperature）互不影响：--field 只选物理场函数，
+    // 质量场是独立追加的派生量。MVW_QUALITY=0 关闭，MVW_QUALITY_MAX_CELLS 调上限。
+    {
+        bool want_quality = true;
+        if (const char* e = std::getenv("MVW_QUALITY")) {
+            if (e[0] == '0') want_quality = false;
+        }
+        const u32 qmax = quality_max_cells();
+        if (want_quality && ncell > (u64)qmax) {
+            std::printf("[warn] 单元数 %llu 超过质量场上限 %u（MVW_QUALITY_MAX_CELLS 可调），"
+                        "跳过 __volume/__aspect/__skew/__jacobian\n",
+                        (unsigned long long)ncell, qmax);
+        } else if (want_quality) {
+            CellQualityFlags qflags;
+            CellQuality q;
+            const Status qs = compute_structured_quality(spec.nx, spec.ny, spec.nz,
+                                                         grid.node_xyz.data(), 3,
+                                                         qflags, q);
+            if (qs != kOk) {
+                std::printf("[warn] 单元质量计算失败(%s)，跳过质量场\n", status_name(qs));
+            } else {
+                const char* qname[4] = { "__volume", "__aspect", "__skew", "__jacobian" };
+                const std::vector<f32>* qvals[4] = { &q.volume, &q.aspect,
+                                                     &q.skew, &q.jacobian };
+                for (int qi = 0; qi < 4; ++qi) {
+                    if (qvals[qi]->empty()) continue;
+                    FieldRecord qr;
+                    std::memset(&qr, 0, sizeof(qr));
+                    std::strncpy(qr.name, qname[qi], sizeof(qr.name) - 1);
+                    qr.assoc = kAssocCell;
+                    qr.type  = kFieldScalar;
+                    qr.comps = 1;
+                    qr.count = (u64)qvals[qi]->size();
+                    st = w.add_field(qr, qvals[qi]->data(),
+                                     (u64)qvals[qi]->size() * sizeof(f32));
+                    if (st != kOk) {
+                        std::printf("质量场 %s 写入失败: %s\n", qname[qi], status_name(st));
+                        return 1;
+                    }
+                }
             }
         }
     }
