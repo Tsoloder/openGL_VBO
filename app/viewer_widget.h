@@ -62,6 +62,10 @@ struct DisplayOptions {
     float filter_lo;
     float filter_hi;
     int   pick_mask;        // PickClass 位掩码
+    // 网格线离散点（需求 §一 7）：线以等间距点列显示，不碰面与点。
+    // 默认关，保证既有截图基线不变。
+    bool  line_dotted;
+    int   line_dot_px;      // 点阵周期（像素），最小按 2 处理
 
     DisplayOptions();
 };
@@ -122,6 +126,17 @@ public:
     void clear_entity_style(mvw::u32 id);
     void clear_all_entity_styles();
     EntityStyle entity_style(mvw::u32 id) const;        // 原始覆盖，不展开继承
+
+    // ---- 显示预设（需求 §一 20）----
+    // 把 DisplayOptions + 实体样式 + 当前变量 + 相机（可选）写成纯文本 .mvpreset。
+    // 没有第三方库：逐行 key=value，std::map 遍历保证 style 行按 id 升序，
+    // 所以同一状态两次 dump 逐字节一致。
+    bool    save_preset(const QString& path, bool with_camera, QString* err) const;
+    // 逐行解析；坏行累计到 err 并继续，不打乱其余项。返回 false 仅表示文件打不开。
+    // 结束时重建切片 / 采样源 / 法向量（需要 GL 的部分在 makeCurrent 里做）。
+    bool    load_preset(const QString& path, QString* err);
+    // 当前状态按 save_preset 的同一格式输出，供验收做字节级 diff。
+    QString preset_dump(bool with_camera) const;
     // 体网格内部面（实体名 "interior"）的显隐。默认关：全展开就是亿级图元。
     void     set_show_interior(bool on);
     // 把一个块的几何从显存里撤掉：段归还池，绘制与拾取都看不到它。
@@ -155,7 +170,9 @@ public:
     int  box_select(int x0, int y0, int x1, int y1);     // 框选，返回命中数
     // 拾取自测（需求 §二 5）：块框与面/线落在同一像素时，块必须优先。
     // 投影是 private，--picktest 只调这个入口，不直接碰内部状态。
-    bool self_test_block_priority();
+    // covered 非空时回传“是否真的找到块框与几何同像素的样本”：
+    // 没覆盖到重叠场景时返回 false，调用方据此打印 SKIP 而不是假 PASS。
+    bool self_test_block_priority(bool* covered = 0);
     void select_all();
     void clear_selection();
     // 按实体 id 选中/取消（命令行与脚本验证用，也供面板调用）
@@ -447,6 +464,9 @@ private:
     // 云图色标：场值范围在加载时扫一遍
     float  field_min_, field_max_;
     bool   field_valid_;
+    // field_min_ == field_max_：常量场。色标只画单色条 + 单值文本，
+    // 计算归一化值时用 1e-30 的 span 防除零，不再伪造上限。
+    bool   field_constant_;
     QString field_name_;
     // 变量列表：包里每个标量一条，可按 cell/node 关联
     struct FieldInfo {

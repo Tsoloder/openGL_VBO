@@ -6,6 +6,7 @@
 #pragma once
 
 #include "types.h"
+#include "quality.h"   // PolyFaceTopology
 
 #include <string>
 #include <utility>
@@ -40,6 +41,31 @@ Status openfoam_boundary_triangles(const OpenFoamMesh& mesh,
 // 由 owner 面估算单元中心（每个单元取其所属面顶点的平均），
 // 精度不高，但足够给八叉树分块用。
 Status openfoam_cell_centers(const OpenFoamMesh& mesh, std::vector<f64>& out_xyz);
+
+// ---------------------------------------------------------------------------
+// 从面表反推六面体单元的 CGNS 角点顺序（polyMesh 本身没有单元节点表）。
+//
+// 逐单元收集 owner/neighbour 两侧的面：
+//   - 必须恰好 6 个面、每面 4 节点，否则 ++skipped 跳过；
+//   - 每个面的环序先按「面质心相对单元质心」统一成法向朝外；
+//   - 第一面取节点集合字典序最小的那个（与面的输入顺序无关）；
+//   - 找与它节点集合不相交的对面，按最近点匹配把两环一一对齐；
+//   - 输出 CGNS hex 顺序 [f0_0..3, f1_0..3]（底面 0-3、顶面 4-7 一一对应）。
+//     CGNS 的底面环序法向指向单元内部（顶面朝外），所以第一面写的是朝外环的
+//     反向；照抄朝外环会让所有规则六面体的雅可比变成 -1（被当成翻转单元）。
+// 面的选取与环序都是确定性的，所以打乱面的输入顺序不影响结果。
+//
+// 输出只覆盖转换成功的单元：
+//   cell_offsets : hex_count + 1，指向 cell_nodes
+//   cell_nodes   : 每个 hex 8 个全局节点号（CGNS 顺序）
+//   cell_ids     : hex_count 个，对应单元在网格里的全局单元号
+// face_owner 为空时无法确定单元，返回空表、skipped = cell_count，不报错。
+// ---------------------------------------------------------------------------
+Status openfoam_hex_cells(const OpenFoamMesh& mesh,
+                          std::vector<u32>& cell_offsets,
+                          std::vector<u32>& cell_nodes,
+                          std::vector<u32>& cell_ids,
+                          u64& hex_count, u64& skipped);
 
 // ---------------------------------------------------------------------------
 // polyMesh 直接打成 .mvpack
@@ -96,6 +122,14 @@ struct PackExtras {
     // 均匀结构网格不用给（dim/grid_cell 已经能隐式生成），省体积。
     const std::vector<u32>* cell_offsets;
     const std::vector<u32>* cell_nodes;
+    // R2：多面体面环拓扑（CGNS NFACE_n）。给了就按面环算多面体体积。
+    const PolyFaceTopology* poly;
+    // R6：只覆盖部分单元的显式单元表（OpenFOAM hex 反推）。cell_ids 是这些单元
+    // 在网格里的全局单元号；质量场按 cell_ids 散写回全局位置，其余单元写 0。
+    // 与 cell_offsets/cell_nodes 不同，它不能拿来写块内单元拓扑（编号不连续）。
+    const std::vector<u32>* partial_cell_offsets;
+    const std::vector<u32>* partial_cell_nodes;
+    const std::vector<u32>* partial_cell_ids;
     // v11：结构化索引空间。为 true 时忽略 cell_offsets/cell_nodes/cell_centers，
     // 由打包器按 cell_dim 划分索引区间、现算单元中心与连接。
     bool structured;
@@ -108,7 +142,8 @@ struct PackExtras {
 
     PackExtras()
         : cell_centers(0), node_scalar(0), face_bc(0),
-          cell_offsets(0), cell_nodes(0),
+          cell_offsets(0), cell_nodes(0), poly(0),
+          partial_cell_offsets(0), partial_cell_nodes(0), partial_cell_ids(0),
           structured(false), structured_points(0), struct_params(0), grid_type(-1) {
         cell_dim[0] = cell_dim[1] = cell_dim[2] = 0;
     }

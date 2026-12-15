@@ -26,6 +26,8 @@
 #if defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#  include <io.h>
+#  include <fcntl.h>
 #endif
 
 #include <cstdio>
@@ -373,9 +375,12 @@ static void run_pick_test(ViewerWidget* view) {
 
         // 需求 §二 5：块框与线/面同像素时块优先。
         // 投影是 private，自测逻辑放在 ViewerWidget 里，这里只调公开入口。
-        const bool block_ok = view->self_test_block_priority();
+        bool covered = false;
+        const bool block_ok = view->self_test_block_priority(&covered);
+        // 未覆盖重叠场景时明确写 SKIP，不再伪装成 PASS；进程退出码保持 0
+        // （既有脚本按文本判定，改退出码会误伤）。
         std::fprintf(stderr, "[pick] --- block_priority selftest: %s ---\n",
-                     block_ok ? "PASS" : "FAIL");
+                     block_ok ? "PASS" : (covered ? "FAIL" : "SKIP"));
         qApp->quit();
     });
 }
@@ -756,6 +761,50 @@ int main(int argc, char** argv) {
         // 状态错乱（表现就是“点了没反应”）。推到事件循环下一轮，等栈退干净再做。
         QTimer::singleShot(0, [load_file, path]() { load_file(path); });
     });
+    // ---- 显示预设（需求 §一 20）：菜单与面板按钮共用同一组回调 ----
+    // 对话框返回栈里直接做 load_preset（含 GL 重建）会踩 QOpenGLWidget 的
+    // 上下文状态，和「打开包」一样推到事件循环下一轮。
+    auto do_save_preset = [&]() {
+        QString path = QFileDialog::getSaveFileName(
+            &win, QString::fromUtf8("保存显示预设"), QString(),
+            QString::fromUtf8("显示预设 (*.mvpreset);;所有文件 (*)"));
+        if (path.isEmpty()) return;
+        if (!path.endsWith(QStringLiteral(".mvpreset"), Qt::CaseInsensitive))
+            path += QStringLiteral(".mvpreset");
+        QString err;
+        if (!view->save_preset(path, true, &err)) {
+            QMessageBox::warning(&win, QString::fromUtf8("保存预设失败"), err);
+            return;
+        }
+        win.statusBar()->showMessage(
+            QString::fromUtf8("已保存显示预设 %1").arg(path), 5000);
+    };
+    auto do_load_preset = [&]() {
+        const QString path = QFileDialog::getOpenFileName(
+            &win, QString::fromUtf8("加载显示预设"), QString(),
+            QString::fromUtf8("显示预设 (*.mvpreset);;所有文件 (*)"));
+        if (path.isEmpty()) return;
+        QString err;
+        if (!view->load_preset(path, &err)) {
+            QMessageBox::warning(&win, QString::fromUtf8("加载预设失败"), err);
+            return;
+        }
+        panel->sync_from_viewer();
+        if (!err.isEmpty())
+            QMessageBox::warning(&win, QString::fromUtf8("预设部分内容被跳过"), err);
+        win.statusBar()->showMessage(
+            QString::fromUtf8("已加载显示预设 %1").arg(path), 5000);
+    };
+    QAction* presetSaveAct = fileMenu->addAction(QString::fromUtf8("保存显示预设…"));
+    QObject::connect(presetSaveAct, &QAction::triggered,
+                     [do_save_preset]() { QTimer::singleShot(0, do_save_preset); });
+    QAction* presetLoadAct = fileMenu->addAction(QString::fromUtf8("加载显示预设…"));
+    QObject::connect(presetLoadAct, &QAction::triggered,
+                     [do_load_preset]() { QTimer::singleShot(0, do_load_preset); });
+    QObject::connect(panel, &DisplayPanel::preset_save_requested,
+                     [do_save_preset]() { QTimer::singleShot(0, do_save_preset); });
+    QObject::connect(panel, &DisplayPanel::preset_load_requested,
+                     [do_load_preset]() { QTimer::singleShot(0, do_load_preset); });
     fileMenu->addSeparator();
     QAction* quitAct = fileMenu->addAction(QString::fromUtf8("退出"));
     QObject::connect(quitAct, &QAction::triggered, &win, &QWidget::close);
@@ -828,6 +877,8 @@ int main(int argc, char** argv) {
     bool wantWire = false;
     bool wantPoles = false;
     bool wantNormals = false;
+    bool wantDotted = false;    // --line-dotted[=px]：网格线以离散点显示（需求 §一 7）
+    int  dottedPx = 4;          // 点阵周期（像素），无值时按 4
     bool wantFilter = false;
     float filterLo = 0.0f, filterHi = 1.0f;
     bool wantPlane = false;
@@ -851,6 +902,11 @@ int main(int argc, char** argv) {
     bool wantCompact = false;  // --compact：段级紧凑（搬段，不重传）
     bool wantScan = false;     // --pickscan=px,py,r：数一块 ID 缓冲里各类像素的占比
     bool zoomCells = false;    // --zoom-cells：缩放到选中单元（或 --cell 指定的单元）
+    // ---- 显示预设（需求 §一 20）----
+    QString presetSave;        // --preset-save=PATH
+    QString presetLoad;        // --preset-load=PATH
+    QString presetDump;        // --preset-dump=PATH：只写文件，不弹窗
+    bool presetDumpStdout = false;   // --preset-dump（无 path）：打到 stdout
     int scanPx = 0, scanPy = 0, scanR = 6;
     int pivotAtPx = 0, pivotAtPy = 0;
     double pivotXYZ[3] = { 0.0, 0.0, 0.0 };
@@ -929,6 +985,19 @@ int main(int argc, char** argv) {
         if (a == "--wire") { wantWire = true; continue; }
         if (a == "--poles") { wantPoles = true; continue; }
         if (a == "--normals") { wantNormals = true; continue; }
+        if (a == "--line-dotted") { wantDotted = true; continue; }
+        if (a.startsWith("--line-dotted=")) {
+            bool ok = false;
+            const int px = a.mid(14).toInt(&ok);
+            if (!ok || px < 2) {
+                std::fprintf(stderr, "[line-dotted] skip %s（周期应为 >=2 的像素数）\n",
+                             a.toUtf8().constData());
+                continue;
+            }
+            wantDotted = true;
+            dottedPx = px;
+            continue;
+        }
         if (a == "--interior") { wantInterior = true; continue; }
         if (a.startsWith("--sliceplane=")) {
             const QStringList ab = a.mid(13).split(',');
@@ -1063,6 +1132,11 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        // ---- 显示预设：纯文件操作，不弹窗 ----
+        if (a.startsWith("--preset-save=")) { presetSave = a.mid(14); continue; }
+        if (a.startsWith("--preset-load=")) { presetLoad = a.mid(14); continue; }
+        if (a.startsWith("--preset-dump=")) { presetDump = a.mid(14); continue; }
+        if (a == "--preset-dump") { presetDumpStdout = true; continue; }
         if (!a.startsWith("--")) load_file(a);
     }
     if (wantColormap) {
@@ -1158,6 +1232,13 @@ int main(int argc, char** argv) {
     if (wantNormals) {
         DisplayOptions o = view->options();
         o.show_normals = true;
+        view->set_options(o);
+        panel->sync_from_viewer();
+    }
+    if (wantDotted) {
+        DisplayOptions o = view->options();
+        o.line_dotted = true;
+        o.line_dot_px = dottedPx;
         view->set_options(o);
         panel->sync_from_viewer();
     }
@@ -1287,6 +1368,48 @@ int main(int argc, char** argv) {
     // 单元缩放在 --cell / 框选之后执行；--shot 模式下由 run_shot_mode 在每步
     // reset_view 之后重新应用（否则第一帧就被复位覆盖）。
     if (zoomCells && shotDir.isEmpty()) view->zoom_to_selected_cells();
+
+    // ---- 显示预设（需求 §一 20）----
+    // 固定顺序：加载包 → --ent-* / --field* → --preset-load → --preset-save
+    //            → --preset-dump → --shot。全部是文件操作，不弹窗。
+    if (!presetLoad.isEmpty()) {
+        QString perr;
+        // 坏行已由 load_preset 逐条打印；这里只补一条“继续启动”的说明
+        if (!view->load_preset(presetLoad, &perr))
+            std::fprintf(stderr, "[preset] load fail，忽略该预设继续启动: %s\n",
+                         presetLoad.toUtf8().constData());
+        panel->sync_from_viewer();
+    }
+    if (!presetSave.isEmpty()) {
+        QString perr;
+        if (!view->save_preset(presetSave, true, &perr))
+            std::fprintf(stderr, "[preset] save fail: %s\n", perr.toUtf8().constData());
+    }
+    if (!presetDump.isEmpty() || presetDumpStdout) {
+        const QString text = view->preset_dump(true);
+        const QByteArray bytes = text.toUtf8();
+        if (!presetDump.isEmpty()) {
+            QFile f(presetDump);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                f.write(bytes);
+                f.close();
+                std::fprintf(stderr, "[preset] dump -> %s (%d 字节)\n",
+                             presetDump.toUtf8().constData(), (int)bytes.size());
+            } else {
+                std::fprintf(stderr, "[preset] dump skip: 打不开 %s\n",
+                             presetDump.toUtf8().constData());
+            }
+        }
+        if (presetDumpStdout) {
+            // stdout 默认是文本模式，会把 \n 翻成 \r\n，和文件版就不是逐字节同一份了
+#if defined(_WIN32)
+            _setmode(_fileno(stdout), _O_BINARY);
+#endif
+            std::fwrite(bytes.constData(), 1, (size_t)bytes.size(), stdout);
+            std::fflush(stdout);
+        }
+    }
+
     if (!shotDir.isEmpty()) run_shot_mode(view, shotDir, wantView, wantPivot ? pivotXYZ : 0, zoomCells);
     else if (benchFrames > 0) run_bench(view, benchFrames);
     else if (pickTest) QTimer::singleShot(400, [view]() { run_pick_test(view); });

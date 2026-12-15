@@ -224,7 +224,36 @@ Status pack_openfoam_to_mvpack(const char* polyMeshDir, const char* outPath,
                  (unsigned long long)mesh.face_count(),
                  (unsigned long long)mesh.cell_count());
     }
-    return pack_faces_to_mvpack(mesh, outPath, opt);
+
+    // R6：polyMesh 没有单元节点表，六面体的 8 个角点要从面表反推，
+    // 才写得出 4 条质量场。MVW_QUALITY=0 时整段跳过（也就不必做这次遍历）。
+    bool want_quality = true;
+    if (const char* e = std::getenv("MVW_QUALITY")) {
+        if (e[0] == '0') want_quality = false;
+    }
+    PackExtras ex;
+    std::vector<u32> hex_off, hex_nodes, hex_ids;
+    u64 hex_count = 0, hex_skipped = 0;
+    // 超过质量场上限时不做这次遍历：打包器会按 qmax 跳过质量场，
+    // 先造一份全网格的 8 节点表只是白占内存。
+    if (want_quality && (u64)mesh.cell_count() <= (u64)quality_max_cells()) {
+        const Status hs = openfoam_hex_cells(mesh, hex_off, hex_nodes, hex_ids,
+                                             hex_count, hex_skipped);
+        if (hs != kOk) {
+            log_warn("六面体角点反推失败(%s)，跳过质量场", status_name(hs));
+        } else {
+            if (opt.verbose)
+                log_info("hex 反推: %llu 个六面体单元，%llu 个跳过（非 6 面 × 4 节点）",
+                         (unsigned long long)hex_count,
+                         (unsigned long long)hex_skipped);
+            if (hex_count > 0) {
+                ex.partial_cell_offsets = &hex_off;
+                ex.partial_cell_nodes = &hex_nodes;
+                ex.partial_cell_ids = &hex_ids;
+            }
+        }
+    }
+    return pack_faces_to_mvpack(mesh, outPath, opt, want_quality ? &ex : 0);
 }
 
 // 通用入口：只要拿到「节点坐标 + 面表 + owner/neighbour」就能打包，
@@ -1077,7 +1106,8 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
                 CellQuality q;
                 const Status qs = compute_cell_quality(*extras->cell_offsets,
                                                        *extras->cell_nodes,
-                                                       mesh.points, qflags, q);
+                                                       mesh.points, qflags,
+                                                       extras->poly, q);
                 if (qs != kOk) {
                     log_warn("单元质量计算失败(%s)，跳过 "
                              "__volume/__aspect/__skew/__jacobian",
@@ -1091,6 +1121,66 @@ Status pack_faces_to_mvpack(const OpenFoamMesh& mesh, const char* outPath,
                     if (st != kOk) return st;
                     st = add_one("__jacobian", kAssocCell, q.jacobian);
                     if (st != kOk) return st;
+                    // R2：多面体的节点数不是 4/5/6/8，长宽比/畸变/雅可比没有定义，
+                    // 只有 __volume 是有效值。数量按节点数统计（= NFACE 出来的真多面体）。
+                    if (extras->poly) {
+                        const std::vector<u32>& co = *extras->cell_offsets;
+                        u64 npoly = 0;
+                        for (size_t c = 0; c + 1 < co.size(); ++c) {
+                            const u32 npe = co[c + 1] - co[c];
+                            if (npe != 4 && npe != 5 && npe != 6 && npe != 8) ++npoly;
+                        }
+                        if (npoly > 0)
+                            log_info("[quality] 多面体单元 %llu 个：仅 __volume 有效"
+                                     "（长宽比/畸变/雅可比不适用）",
+                                     (unsigned long long)npoly);
+                    }
+                }
+            } else if (extras->partial_cell_offsets && extras->partial_cell_nodes &&
+                       extras->partial_cell_ids &&
+                       extras->partial_cell_offsets->size() >= 2 &&
+                       extras->partial_cell_ids->size() + 1 ==
+                           extras->partial_cell_offsets->size()) {
+                // R6：OpenFOAM 的 hex 反推表只覆盖部分单元（非 hex 没节点表）。
+                // 先按这份紧凑表算，再按 cell_ids 散写回全局单元号，其余位置写 0。
+                CellQualityFlags qflags;
+                CellQuality q;
+                const Status qs = compute_cell_quality(*extras->partial_cell_offsets,
+                                                       *extras->partial_cell_nodes,
+                                                       mesh.points, qflags, q);
+                if (qs != kOk) {
+                    log_warn("单元质量计算失败(%s)，跳过 "
+                             "__volume/__aspect/__skew/__jacobian",
+                             status_name(qs));
+                } else {
+                    const std::vector<u32>& ids = *extras->partial_cell_ids;
+                    std::vector<f32> vol((size_t)ncell, 0.0f);
+                    std::vector<f32> asp((size_t)ncell, 0.0f);
+                    std::vector<f32> skw((size_t)ncell, 0.0f);
+                    std::vector<f32> jac((size_t)ncell, 0.0f);
+                    const size_t n = q.volume.size();
+                    size_t written = 0;
+                    for (size_t k = 0; k < ids.size() && k < n; ++k) {
+                        const u32 id = ids[k];
+                        if ((u64)id >= ncell) continue;
+                        vol[(size_t)id] = q.volume[k];
+                        if (k < q.aspect.size())   asp[(size_t)id] = q.aspect[k];
+                        if (k < q.skew.size())     skw[(size_t)id] = q.skew[k];
+                        if (k < q.jacobian.size()) jac[(size_t)id] = q.jacobian[k];
+                        ++written;
+                    }
+                    st = add_one("__volume", kAssocCell, vol);
+                    if (st != kOk) return st;
+                    st = add_one("__aspect", kAssocCell, asp);
+                    if (st != kOk) return st;
+                    st = add_one("__skew", kAssocCell, skw);
+                    if (st != kOk) return st;
+                    st = add_one("__jacobian", kAssocCell, jac);
+                    if (st != kOk) return st;
+                    if (written > 0)
+                        log_info("质量场: %llu 个六面体单元有值，其余 %llu 个单元写 0",
+                                 (unsigned long long)written,
+                                 (unsigned long long)(ncell - (u64)written));
                 }
             }
         }

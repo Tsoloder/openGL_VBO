@@ -11,7 +11,8 @@
 //
 // 支持的单元类型（按每单元节点数 npe 区分）：
 //   4  = 四面体   5 = 金字塔   6 = 三棱柱   8 = 六面体
-// 其它 npe：体积写 0，其余三项也写 0。
+// 其它 npe 视为多面体：给了 PolyFaceTopology 就按面环散度算体积，
+// 没给（poly = 0）或面区间为空时体积写 0；其余三项一律写 0。
 #pragma once
 
 #include "meshview/types.h"
@@ -36,13 +37,42 @@ struct CellQuality {
     std::vector<f32> jacobian;   // 角点归一化雅可比，负值表示翻转
 };
 
+// 多面体的面环拓扑（CGNS 的 NGON_n + NFACE_n）。四个数组必须一起给：
+//   cell_face_offsets : cell_count + 1，单元 → cell_face_ids 的区间
+//   cell_face_ids     : 每个单元引用的面号（下标进 face_offsets）
+//   face_offsets      : face_count + 1，面 → face_verts 的区间
+//   face_verts        : 展平节点号（全局节点号，和 cell_nodes 同一套编号）
+// 指针全为空（nullptr）表示没有拓扑，等价于旧行为。
+struct PolyFaceTopology {
+    const std::vector<u32>* cell_face_offsets;
+    const std::vector<u32>* cell_face_ids;
+    const std::vector<u32>* face_offsets;
+    const std::vector<u32>* face_verts;
+
+    PolyFaceTopology();
+    PolyFaceTopology(const std::vector<u32>* coff, const std::vector<u32>* cfid,
+                     const std::vector<u32>* foff, const std::vector<u32>* fverts);
+};
+
 // 计算单元质量。cell_offsets / cell_nodes / points 长度不自洽时返回 kCorrupt，
 // 参数明显非法（cell_offsets 少于 2 项、points 不是 3 的倍数等）返回 kInvalidArg。
+// poly 非空但面环表为空 / 长度对不上 / 面号或节点号越界，同样返回 kCorrupt。
 Status compute_cell_quality(const std::vector<u32>& cell_offsets,
                             const std::vector<u32>& cell_nodes,
                             const std::vector<f64>& points,
                             const CellQualityFlags& flags,
+                            const PolyFaceTopology* poly,
                             CellQuality& out);
+
+// 旧签名：没有面环拓扑（poly = 0）。内联转发，调用点不用改。
+inline Status compute_cell_quality(const std::vector<u32>& cell_offsets,
+                                   const std::vector<u32>& cell_nodes,
+                                   const std::vector<f64>& points,
+                                   const CellQualityFlags& flags,
+                                   CellQuality& out) {
+    return compute_cell_quality(cell_offsets, cell_nodes, points, flags,
+                                (const PolyFaceTopology*)0, out);
+}
 
 // 质量场的默认单元数上限。超过时调用方应跳过并告警，不要静默截断。
 const u32 kQualityMaxCells = 20000000u;

@@ -159,7 +159,32 @@ void DisplayPanel::build_ui() {
     rowP->addWidget(sl_point_size_, 1);
     rowP->addWidget(lab_point_size_);
     lEdge->addRow(QString::fromUtf8("点大小"), rowP);
+
+    cb_line_dotted_ = new QCheckBox(QString::fromUtf8("网格线离散点"), gEdge);
+    cb_line_dotted_->setToolTip(QString::fromUtf8(
+        "线按 4×4 屏幕像素为周期画成点列（只影响网格线，不影响面与点）。"));
+    lEdge->addWidget(cb_line_dotted_);
     lay->addWidget(gEdge);
+
+    // ---- 显示预设（需求 §一 20）----
+    QGroupBox* gPreset = new QGroupBox(QString::fromUtf8("显示预设"), body);
+    QVBoxLayout* lPreset = new QVBoxLayout(gPreset);
+    QPushButton* bt_preset_save = new QPushButton(QString::fromUtf8("保存显示预设…"), gPreset);
+    QPushButton* bt_preset_load = new QPushButton(QString::fromUtf8("加载显示预设…"), gPreset);
+    lPreset->addWidget(bt_preset_save);
+    lPreset->addWidget(bt_preset_load);
+    QLabel* presetHint = new QLabel(QString::fromUtf8(
+        "预设保存显示选项、实体样式、当前变量与相机（.mvpreset 文本）。"), gPreset);
+    presetHint->setWordWrap(true);
+    presetHint->setStyleSheet("color:#888;");
+    lPreset->addWidget(presetHint);
+    connect(bt_preset_save, &QPushButton::clicked, this, [this]() {
+        emit preset_save_requested();
+    });
+    connect(bt_preset_load, &QPushButton::clicked, this, [this]() {
+        emit preset_load_requested();
+    });
+    lay->addWidget(gPreset);
 
     // ---- 拾取类别（需求 §二 1、2）----
     QGroupBox* gPick = new QGroupBox(QString::fromUtf8("可选择对象"), body);
@@ -277,7 +302,7 @@ void DisplayPanel::build_ui() {
     QList<QCheckBox*> allChecks;
     allChecks << cb_faces_ << cb_edges_ << cb_points_ << cb_blocks_
               << cb_axes_ << cb_entity_color_ << cb_colormap_ << cb_poles_ << cb_normals_
-              << cb_slice_edges_ << picks;
+              << cb_slice_edges_ << cb_line_dotted_ << picks;
     for (int i = 0; i < allChecks.size(); ++i)
         connect(allChecks[i], &QCheckBox::toggled, this, [this](bool) { push_options(); });
 
@@ -379,6 +404,10 @@ void DisplayPanel::pull_options() {
     sl_alpha_->setValue((int)(o.face_alpha * 100.0f + 0.5f));
     cb_filter_->setChecked(o.filter_on);
     cb_slice_edges_->setChecked(o.slice_cell_edges);
+    cb_line_dotted_->setChecked(o.line_dotted);
+    cb_line_dotted_->setToolTip(
+        QString::fromUtf8("线按 %1×%1 屏幕像素为周期画成点列（只影响网格线）。")
+            .arg(o.line_dot_px > 0 ? o.line_dot_px : 4));
     sl_filter_lo_->setValue((int)(o.filter_lo * 100.0f + 0.5f));
     sl_filter_hi_->setValue((int)(o.filter_hi * 100.0f + 0.5f));
     lab_filter_->setText(QString("%1% ~ %2%").arg(sl_filter_lo_->value()).arg(sl_filter_hi_->value()));
@@ -435,6 +464,7 @@ void DisplayPanel::push_options() {
     o.filter_lo       = (float)sl_filter_lo_->value() / 100.0f;
     o.filter_hi       = (float)sl_filter_hi_->value() / 100.0f;
     o.slice_cell_edges = cb_slice_edges_->isChecked();
+    o.line_dotted      = cb_line_dotted_->isChecked();
     if (o.filter_hi < o.filter_lo) o.filter_hi = o.filter_lo;
     lab_filter_->setText(QString("%1% ~ %2%").arg(sl_filter_lo_->value()).arg(sl_filter_hi_->value()));
 

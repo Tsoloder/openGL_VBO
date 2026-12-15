@@ -54,6 +54,15 @@ struct CgnsMesh {
     std::vector<u32> cell_nodes;    // 展平的单元节点索引
     std::vector<f64> cell_centers;  // 3 * cell_count
 
+    // 多面体（NFACE_n）单元的面环拓扑。只有 NFACE_n 定义出来的单元有面区间，
+    // 其它单元（体单元段）对应的区间为空；文件里没有多面体时四个数组都为空。
+    // cell_face_* 的下标是单元号，poly_face_* 的下标是多面体面号（NGON_n 的全局
+    // 面号，按文件顺序 0 基）。有了它才能对任意面数的多面体算体积。
+    std::vector<u32> cell_face_offsets;  // cell_count + 1（空 = 没有拓扑）
+    std::vector<u32> cell_face_ids;      // 每个单元引用的面号
+    std::vector<u32> poly_face_offsets;  // face_count + 1
+    std::vector<u32> poly_face_verts;    // 展平节点号
+
     // 边界面（文件里给的 Element 段或结构化 Zone 的六个侧面）
     std::vector<u32> face_offsets;  // face_count + 1
     std::vector<u32> face_verts;

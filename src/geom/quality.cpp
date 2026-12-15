@@ -5,6 +5,8 @@
 //               体积，全部求和再取绝对值。三角形朝向先按单元质心统一成朝外，
 //               因为各单元类型的面表绕序并不一致（比如六面体的底面与侧面
 //               方向相反），不统一的话单元一旦离开原点，体积就会算错。
+//               多面体（PolyFaceTopology 给了面环）走同一套散度公式，只是面
+//               表来自文件而不是模板。
 //   aspect    : 六面体按 x/y/z 三组对边分别求平均边长，取 max/min；
 //               其它类型取全部边长的 max/min。边长都是 3D 距离。
 //               单元体积为 0（节点共面）时写 0。
@@ -26,6 +28,16 @@ namespace mvw {
 
 CellQualityFlags::CellQualityFlags()
     : volume(true), aspect(true), skew(true), jacobian(true) {}
+
+PolyFaceTopology::PolyFaceTopology()
+    : cell_face_offsets(0), cell_face_ids(0), face_offsets(0), face_verts(0) {}
+
+PolyFaceTopology::PolyFaceTopology(const std::vector<u32>* coff,
+                                   const std::vector<u32>* cfid,
+                                   const std::vector<u32>* foff,
+                                   const std::vector<u32>* fverts)
+    : cell_face_offsets(coff), cell_face_ids(cfid),
+      face_offsets(foff), face_verts(fverts) {}
 
 u32 quality_max_cells() {
     const char* e = std::getenv("MVW_QUALITY_MAX_CELLS");
@@ -153,6 +165,78 @@ f64 cell_volume(const f64* p, const FaceDef* faces, u32 nface, u32 npe) {
         }
     }
     return std::fabs(sum) / 6.0;
+}
+
+// 多面体体积：面表来自文件（PolyFaceTopology），不是模板。
+// 逐面环以首顶点为扇心三角化，按散度定理累加 a·(b×c)，取 |Σ|/6。
+// 朝向同样按「面质心相对单元质心」统一成朝外：文件里的面环可能从相邻单元
+// 抄来（法向指向本单元内部），不统一的话相邻面会互相抵消。
+// 三角形面退化成普通四面体体积，和模板路径同一套公式、同一数量级。
+f64 poly_cell_volume(const std::vector<u32>& cell_nodes, size_t b, u32 npe,
+                     const u32* face_ids, u32 nface,
+                     const std::vector<u32>& face_offsets,
+                     const std::vector<u32>& face_verts,
+                     const std::vector<f64>& points) {
+    f64 cx = 0.0, cy = 0.0, cz = 0.0;
+    for (u32 i = 0; i < npe; ++i) {
+        const size_t g = (size_t)cell_nodes[b + (size_t)i] * 3;
+        cx += points[g + 0];
+        cy += points[g + 1];
+        cz += points[g + 2];
+    }
+    const f64 inv_n = (npe > 0) ? 1.0 / (f64)npe : 0.0;
+    cx *= inv_n; cy *= inv_n; cz *= inv_n;
+
+    f64 sum = 0.0;
+    for (u32 f = 0; f < nface; ++f) {
+        const size_t fb = (size_t)face_offsets[(size_t)face_ids[f]];
+        const size_t fe = (size_t)face_offsets[(size_t)face_ids[f] + 1];
+        if (fe < fb + 3) continue;
+        const f64* a = points.data() + (size_t)face_verts[fb] * 3;
+        for (size_t k = fb + 1; k + 1 < fe; ++k) {
+            const f64* b = points.data() + (size_t)face_verts[k] * 3;
+            const f64* c = points.data() + (size_t)face_verts[k + 1] * 3;
+            f64 det = a[0] * (b[1] * c[2] - b[2] * c[1])
+                    + a[1] * (b[2] * c[0] - b[0] * c[2])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            const f64 ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+            const f64 vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+            const f64 nx = uy * vz - uz * vy;
+            const f64 ny = uz * vx - ux * vz;
+            const f64 nz = ux * vy - uy * vx;
+            const f64 mx = (a[0] + b[0] + c[0]) * (1.0 / 3.0) - cx;
+            const f64 my = (a[1] + b[1] + c[1]) * (1.0 / 3.0) - cy;
+            const f64 mz = (a[2] + b[2] + c[2]) * (1.0 / 3.0) - cz;
+            if (nx * mx + ny * my + nz * mz < 0.0) det = -det;
+            sum += det;
+        }
+    }
+    return std::fabs(sum) / 6.0;
+}
+
+// 面环表的整体校验。越界/长度不符一律 kCorrupt，不做部分计算——半套拓扑
+// 算出来的体积没有意义，而且会把越界访问藏起来。
+Status validate_poly_topology(const PolyFaceTopology* poly, size_t ncell, u64 nnode) {
+    if (!poly->cell_face_offsets || !poly->cell_face_ids ||
+        !poly->face_offsets || !poly->face_verts) return kCorrupt;
+    const std::vector<u32>& co = *poly->cell_face_offsets;
+    const std::vector<u32>& ci = *poly->cell_face_ids;
+    const std::vector<u32>& fo = *poly->face_offsets;
+    const std::vector<u32>& fv = *poly->face_verts;
+    if (co.size() != ncell + 1) return kCorrupt;
+    if (fo.size() < 2) return kCorrupt;
+    if ((u64)co[ncell] > (u64)ci.size()) return kCorrupt;
+    if ((u64)fo[fo.size() - 1] > (u64)fv.size()) return kCorrupt;
+    for (size_t i = 0; i < ncell; ++i)
+        if (co[i + 1] < co[i]) return kCorrupt;
+    for (size_t i = 0; i + 1 < fo.size(); ++i)
+        if (fo[i + 1] < fo[i]) return kCorrupt;
+    const u32 nface = (u32)(fo.size() - 1);
+    for (size_t i = 0; i < ci.size(); ++i)
+        if (ci[i] >= nface) return kCorrupt;
+    for (size_t i = 0; i < fv.size(); ++i)
+        if ((u64)fv[i] >= nnode) return kCorrupt;
+    return kOk;
 }
 
 // max/min 形式的比值，min 归零时返回 0（退化单元）
@@ -310,6 +394,7 @@ Status compute_cell_quality(const std::vector<u32>& cell_offsets,
                             const std::vector<u32>& cell_nodes,
                             const std::vector<f64>& points,
                             const CellQualityFlags& flags,
+                            const PolyFaceTopology* poly,
                             CellQuality& out) {
     if (cell_offsets.size() < 2) return kInvalidArg;
     if (points.size() % 3 != 0) return kInvalidArg;
@@ -319,6 +404,10 @@ Status compute_cell_quality(const std::vector<u32>& cell_offsets,
     if ((u64)cell_offsets[ncell] > (u64)cell_nodes.size()) return kCorrupt;
     for (size_t i = 0; i < ncell; ++i)
         if (cell_offsets[i + 1] < cell_offsets[i]) return kCorrupt;
+    if (poly) {
+        const Status ps = validate_poly_topology(poly, ncell, nnode);
+        if (ps != kOk) return ps;
+    }
 
     // 输出数组一律先铺 0：不适用、类型不认识、退化，全都落到 0，
     // 保证调用方拿到的每个元素都写过。
@@ -336,22 +425,46 @@ Status compute_cell_quality(const std::vector<u32>& cell_offsets,
         const u32 b = cell_offsets[c];
         const u32 e = cell_offsets[c + 1];
         const u32 npe = e - b;
-        // 只认 4/5/6/8 节点类型：其它类型四项都保持 0，也不去碰节点号
-        if (npe != 4 && npe != 5 && npe != 6 && npe != 8) continue;
+        const bool known = (npe == 4 || npe == 5 || npe == 6 || npe == 8);
+        // 多面体的面区间。没有拓扑、或这个单元没有面（体单元段）时为空。
+        const u32 poly_b = poly ? (*poly->cell_face_offsets)[c] : 0;
+        const u32 poly_e = poly ? (*poly->cell_face_offsets)[c + 1] : 0;
+        const u32 poly_nf = (poly_e > poly_b) ? (poly_e - poly_b) : 0;
+        // 两项都没有：不认识的节点数、也没有面环 → 四项保持 0
+        if (!known && poly_nf == 0) continue;
 
+        // 模板路径只需要前 8 个节点；多面体路径要用全部节点算质心。
         f64 p[8 * 3];
         bool ok = true;
-        for (u32 k = 0; k < npe; ++k) {
+        for (u32 k = 0; k < npe && k < 8; ++k) {
             const u64 g = (u64)cell_nodes[(size_t)b + k];
             if (g >= nnode) { ok = false; break; }
             p[(size_t)k * 3 + 0] = points[(size_t)g * 3 + 0];
             p[(size_t)k * 3 + 1] = points[(size_t)g * 3 + 1];
             p[(size_t)k * 3 + 2] = points[(size_t)g * 3 + 2];
         }
-        if (!ok) return kCorrupt;
+        if (known && !ok) return kCorrupt;
+        if (!known) {
+            // 多面体：节点号要全部检查，越界直接报错而不是悄悄算个错体积
+            for (u32 k = 0; k < npe; ++k)
+                if ((u64)cell_nodes[(size_t)b + k] >= nnode) return kCorrupt;
+        }
 
         CellMetrics m;
-        if (!cell_metrics(p, npe, flags, m)) continue;
+        const bool templated = known && cell_metrics(p, npe, flags, m);
+        if (!templated) {
+            // 非模板节点数：长宽比/畸变/雅可比不适用，保持 0
+            m.volume = 0.0; m.aspect = 0.0; m.skew = 0.0; m.jacobian = 0.0;
+        }
+        if (poly_nf > 0 && flags.volume) {
+            // 有面环就以它为准：多面体只有这条路能算；4/5/6/8 节点的单元
+            // （比如 NFACE 写出来的六面体）也用它，避免节点顺序不是模板顺序
+            // 时算出一个错值。
+            m.volume = poly_cell_volume(cell_nodes, (size_t)b, npe,
+                                        &(*poly->cell_face_ids)[poly_b], poly_nf,
+                                        *poly->face_offsets, *poly->face_verts,
+                                        points);
+        }
         if (flags.volume)   out.volume[c]   = (f32)m.volume;
         if (flags.aspect)   out.aspect[c]   = (f32)m.aspect;
         if (flags.skew)     out.skew[c]     = (f32)m.skew;

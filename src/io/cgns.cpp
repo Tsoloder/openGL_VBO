@@ -26,6 +26,10 @@ void CgnsMesh::clear() {
     cell_offsets.clear();
     cell_nodes.clear();
     cell_centers.clear();
+    cell_face_offsets.clear();
+    cell_face_ids.clear();
+    poly_face_offsets.clear();
+    poly_face_verts.clear();
     face_offsets.clear();
     face_verts.clear();
     face_owner.clear();
@@ -778,8 +782,18 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
 
     // ---- 多面体单元（NFACE_n）：单元 = 一组面号，归属也从面号引用推 ----
     // 被两个单元引用的面就是内部面，不进边界；只被一个引用的就是边界。
+    // 面环拓扑同时留一份：cell_face_offsets/cell_face_ids 指向 poly_face_*，
+    // 给质量计算用（NFACE 单元的节点表是“按面拼出来的”，顺序没有几何含义，
+    // 只有面环能算体积）。体单元段的单元先占号，它们的区间保持为空。
     const u64 struct_cell_count = out.cell_count();
     if (!nface_secs.empty()) {
+        out.cell_face_offsets.assign((size_t)struct_cell_count + 1, 0);
+        out.poly_face_offsets.reserve(gfaces.size() + 1);
+        for (size_t fi = 0; fi < gfaces.size(); ++fi)
+            out.poly_face_offsets.push_back(gfaces[fi].first);
+        out.poly_face_offsets.push_back((u32)gverts.size());
+        out.poly_face_verts = gverts;
+
         std::vector<u32> nds;
         std::vector<u32> fl;
         for (size_t s = 0; s < nface_secs.size(); ++s) {
@@ -807,6 +821,10 @@ static Status read_cgns_zone(const h5::File& f, const std::string& base_name,
                 const u32 cell = (u32)out.cell_count();
                 for (size_t q = 0; q < nds.size(); ++q) out.cell_nodes.push_back(nds[q]);
                 out.cell_offsets.push_back((u32)out.cell_nodes.size());
+                // 面环拓扑：本单元引用的面号（全局 NGON 面号 = gfaces 下标）
+                for (size_t q = 0; q < fl.size(); ++q)
+                    out.cell_face_ids.push_back(fl[q]);
+                out.cell_face_offsets.push_back((u32)out.cell_face_ids.size());
                 for (size_t q = 0; q < fl.size(); ++q) {
                     GFace& g = gfaces[(size_t)fl[q]];
                     if (g.owner == 0xFFFFFFFFu) {
@@ -1023,6 +1041,30 @@ static void append_zone(CgnsMesh& dst, const CgnsMesh& src,
 
     dst.cell_centers.insert(dst.cell_centers.end(),
                             src.cell_centers.begin(), src.cell_centers.end());
+
+    // 多面体面环拓扑：只有带 NFACE 的 Zone 才有；面号与节点号都要平移。
+    // 没有拓扑的 Zone 也要给 dst 补一段空区间，否则 cell_face_offsets 的长度
+    // 会对不上合并后的 cell_count + 1。
+    if (!src.cell_face_offsets.empty() && src.poly_face_offsets.size() >= 2) {
+        const u32 fid_base = dst.poly_face_offsets.empty()
+                             ? 0u : (u32)(dst.poly_face_offsets.size() - 1);
+        const u32 pvert_base = (u32)dst.poly_face_verts.size();
+        for (size_t i = 0; i < src.poly_face_verts.size(); ++i)
+            dst.poly_face_verts.push_back(src.poly_face_verts[i] + node_base);
+        if (dst.poly_face_offsets.empty()) dst.poly_face_offsets.push_back(0);
+        for (size_t i = 1; i < src.poly_face_offsets.size(); ++i)
+            dst.poly_face_offsets.push_back(src.poly_face_offsets[i] + pvert_base);
+        const u32 id_base = (u32)dst.cell_face_ids.size();
+        for (size_t i = 0; i < src.cell_face_ids.size(); ++i)
+            dst.cell_face_ids.push_back(src.cell_face_ids[i] + fid_base);
+        if (dst.cell_face_offsets.empty())
+            dst.cell_face_offsets.assign((size_t)cell_base + 1, 0);
+        for (size_t i = 1; i < src.cell_face_offsets.size(); ++i)
+            dst.cell_face_offsets.push_back(src.cell_face_offsets[i] + id_base);
+    } else if (!dst.cell_face_offsets.empty()) {
+        for (u64 i = 0; i < src.cell_count(); ++i)
+            dst.cell_face_offsets.push_back((u32)dst.cell_face_ids.size());
+    }
 
     // 边界面
     if (dst.face_offsets.empty()) dst.face_offsets.push_back(0);
@@ -1316,6 +1358,17 @@ Status pack_cgns_to_mvpack(const char* cgnsPath, const char* outPath,
                !(cm.uniform && cm.grid_cell > 0.0)) {
         ex.cell_offsets = &cm.cell_offsets;
         ex.cell_nodes = &cm.cell_nodes;
+    }
+    // R2：多面体面环拓扑。有 NFACE 单元才给，其余（纯体单元段/结构区）不给，
+    // 走模板路径算体积，数值与改动前一致。
+    PolyFaceTopology pt;
+    if (!cm.cell_face_offsets.empty() && !cm.cell_face_ids.empty() &&
+        cm.poly_face_offsets.size() >= 2 && !cm.poly_face_verts.empty()) {
+        pt.cell_face_offsets = &cm.cell_face_offsets;
+        pt.cell_face_ids = &cm.cell_face_ids;
+        pt.face_offsets = &cm.poly_face_offsets;
+        pt.face_verts = &cm.poly_face_verts;
+        ex.poly = &pt;
     }
     if (!cm.face_bc.empty()) {
         ex.face_bc = &cm.face_bc;

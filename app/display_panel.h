@@ -22,6 +22,12 @@ public:
 
     void sync_from_viewer();     // 载入新包后刷新可交互状态
 
+signals:
+    // 显示预设（需求 §一 20）：对话框开在宿主窗口里，
+    // 面板只发请求，避免面板持有文件路径状态。
+    void preset_save_requested();
+    void preset_load_requested();
+
 private:
     void build_ui();
     void push_options();         // 面板 -> ViewerWidget
@@ -45,6 +51,7 @@ private:
     QSlider*   sl_filter_hi_;
     QLabel*    lab_filter_;
     QCheckBox* cb_slice_;
+    QCheckBox* cb_line_dotted_;   // 网格线以离散点显示（需求 §一 7）
     QCheckBox* cb_slice_edges_;   // 切片上画单元棱
     QComboBox* com_slice_axis_;
     QSlider*   sl_slice_pos_;

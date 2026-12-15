@@ -65,6 +65,9 @@ struct DrawStyle {
     f32    grad_max[3];   // 渐变终点
     int    point_shape;   // PointShape
     f32    point_size;    // 点像素尺寸
+    // 点抽稀步长：只在 kPrimPoints 生效。GPU 端按 gl_VertexID % stride 丢弃，
+    // 用于远景百万点场景，避免点云把整屏铺满（CPU 数据不动）。
+    int    point_stride;
     f32    line_width;    // 线宽（有效范围取决于驱动，通常只有 1）
     f32    alpha;         // 0..1，独立于 color[3]
     bool   depth_write;   // 透明物体应关掉，避免遮挡自身体积
@@ -72,6 +75,11 @@ struct DrawStyle {
     int    scalar_mode;   // 0=不用顶点标量，1=彩虹云图
     bool   wire_tri;      // 三角形以线框绘制（非结构网格没有边几何时用）
     bool   no_cull;       // 关背面剔除（非结构网格的面绕序不一定统一）
+    // 离散点线（需求 §一 7）：非点图元按屏幕像素做二维点阵裁剪。
+    // dotted=0 关闭；dot_period 是点阵周期（像素），每 p×p 格只留左上 2×2。
+    // 只应在 kPrimLines 上开，draw_styled 对点/面统一传 0。
+    int    dotted;
+    f32    dot_period;
     // 云图值域过滤（需求 §二 6）：范围外的颜色压淡，用来突出“检查指标”区间
     int    filter_on;
     f32    filter_lo;
@@ -214,6 +222,9 @@ private:
     gl::GLint  u_point_shape_;
     gl::GLint  u_is_point_;
     gl::GLint  u_point_size_;
+    gl::GLint  u_point_stride_;
+    gl::GLint  u_dotted_;
+    gl::GLint  u_dot_period_;
     gl::GLint  u_alpha_;
     gl::GLint  u_scalar_mode_;
     gl::GLint  u_filter_on_;

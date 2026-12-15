@@ -9,6 +9,7 @@
 #include <QFont>
 #include <QStringList>
 #include <QFileInfo>
+#include <QFile>
 
 #include <cmath>
 #include <cstring>
@@ -45,7 +46,8 @@ DisplayOptions::DisplayOptions()
       show_axes(true), color_by_entity(false), colormap(false),
       slice_cell_edges(true), show_poles(false),
       show_normals(false), filter_on(false), filter_lo(0.0f), filter_hi(1.0f),
-      pick_mask(kPickBlock | kPickFace | kPickEdge) {}
+      pick_mask(kPickBlock | kPickFace | kPickEdge),
+      line_dotted(false), line_dot_px(4) {}
 
 PickResult::PickResult()
     : hit(false), kind(0), entity_id(0), block_id(0), prim(0), cell_id(0), face_nv(0),
@@ -185,7 +187,7 @@ ViewerWidget::ViewerWidget(QWidget* parent)
       show_interior_(false),
       gl_ok_(false), fps_(0.0f), last_frame_ms_(0.0f), last_edge_lod_(0),
       znear_(1e-4f), zfar_(1e6f),
-      field_min_(0.0f), field_max_(1.0f), field_valid_(false),
+      field_min_(0.0f), field_max_(1.0f), field_valid_(false), field_constant_(false),
       active_field_(-1),
       cell_tbo_ok_(false), node_tbo_ok_(false),
       tbo_enabled_(std::getenv("MVW_NO_TBO") == 0),
@@ -410,6 +412,441 @@ EntityStyle ViewerWidget::effective_entity_style(mvw::u32 ent) const {
         id = p;
     }
     return eff;
+}
+
+// ---------------------------------------------------------------------------
+// 显示预设（需求 §一 20）
+// ---------------------------------------------------------------------------
+// 纯文本 .mvpreset，逐行 key=value：
+//   version=1
+//   opt.<字段>=<值>                 DisplayOptions 的全部字段
+//   field=<变量名>
+//   cam.yaw / cam.pitch / cam.dist / cam.target=x,y,z
+//   style.id=<id> color=r,g,b alpha=a mode=m
+// 浮点用 9 位有效数字（float 精确往返位数），保证 save → load → dump
+// 逐字节一致；输出顺序写死，style 行走 std::map 天然按 id 升序。
+static QString preset_num(float v) {
+    if (!(v == v)) return QStringLiteral("0");     // NaN 不落盘
+    return QString::number((double)v, 'g', 9);
+}
+
+static QString preset_line(const char* key, const QString& val) {
+    return QString::fromLatin1(key) + QLatin1Char('=') + val + QLatin1Char('\n');
+}
+
+// 唯一的文本生成入口：save_preset 落盘与 preset_dump 输出必须走同一条路，
+// 否则两边格式一漂移，往返 diff 就永远对不上。
+static QString preset_build_text(const DisplayOptions& o,
+                                 const std::map<mvw::u32, EntityStyle>& styles,
+                                 const QString& field,
+                                 bool with_camera, float yaw, float pitch, float dist,
+                                 const float target[3]) {
+    QString s = preset_line("version", QStringLiteral("1"));
+    s += preset_line("opt.show_faces",       o.show_faces ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.show_edges",       o.show_edges ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.show_points",      o.show_points ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.show_blocks",      o.show_blocks ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.face_mode",        QString::number(o.face_mode));
+    s += preset_line("opt.point_shape",      QString::number(o.point_shape));
+    s += preset_line("opt.point_size",       preset_num(o.point_size));
+    s += preset_line("opt.face_alpha",       preset_num(o.face_alpha));
+    s += preset_line("opt.grad_face",        QString::number(o.grad_face));
+    s += preset_line("opt.grad_edge",        QString::number(o.grad_edge));
+    s += preset_line("opt.show_axes",        o.show_axes ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.color_by_entity",  o.color_by_entity ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.colormap",         o.colormap ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.slice_cell_edges", o.slice_cell_edges ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.show_poles",       o.show_poles ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.show_normals",     o.show_normals ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.filter_on",        o.filter_on ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.filter_lo",        preset_num(o.filter_lo));
+    s += preset_line("opt.filter_hi",        preset_num(o.filter_hi));
+    s += preset_line("opt.pick_mask",        QString::number(o.pick_mask));
+    s += preset_line("opt.line_dotted",      o.line_dotted ? QStringLiteral("1") : QStringLiteral("0"));
+    s += preset_line("opt.line_dot_px",      QString::number(o.line_dot_px));
+    s += preset_line("field", field);
+    if (with_camera) {
+        s += preset_line("cam.yaw",   preset_num(yaw));
+        s += preset_line("cam.pitch", preset_num(pitch));
+        s += preset_line("cam.dist",  preset_num(dist));
+        s += preset_line("cam.target",
+                         preset_num(target[0]) + QLatin1Char(',') +
+                         preset_num(target[1]) + QLatin1Char(',') +
+                         preset_num(target[2]));
+    }
+    for (std::map<mvw::u32, EntityStyle>::const_iterator it = styles.begin();
+         it != styles.end(); ++it) {
+        QString line = QStringLiteral("style.id=%1").arg((uint)it->first);
+        const EntityStyle& st = it->second;
+        if (st.color_on) {
+            line += QStringLiteral(" color=%1,%2,%3")
+                        .arg(preset_num(st.rgb[0]), preset_num(st.rgb[1]),
+                             preset_num(st.rgb[2]));
+        }
+        if (st.alpha_on) line += QStringLiteral(" alpha=") + preset_num(st.alpha);
+        if (st.face_mode >= 0) line += QStringLiteral(" mode=") + QString::number(st.face_mode);
+        s += line + QLatin1Char('\n');
+    }
+    return s;
+}
+
+static bool preset_parse_bool(const QString& v, bool* out) {
+    const QString t = v.trimmed().toLower();
+    if (t == QStringLiteral("1") || t == QStringLiteral("true") ||
+        t == QStringLiteral("on") || t == QStringLiteral("yes")) {
+        *out = true;
+        return true;
+    }
+    if (t == QStringLiteral("0") || t == QStringLiteral("false") ||
+        t == QStringLiteral("off") || t == QStringLiteral("no")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool preset_parse_int(const QString& v, int* out) {
+    bool ok = false;
+    const int x = v.trimmed().toInt(&ok);
+    if (!ok) return false;
+    *out = x;
+    return true;
+}
+
+static bool preset_parse_float(const QString& v, float* out) {
+    bool ok = false;
+    const float x = v.trimmed().toFloat(&ok);
+    if (!ok) return false;
+    *out = x;
+    return true;
+}
+
+// 单个 opt.* 键的赋值。返回 false 表示键名不认识或值非法，
+// 由调用方累计到 err 后继续解析下一行。
+static bool preset_apply_opt(DisplayOptions& o, const QString& key, const QString& val) {
+    bool b = false;
+    int i = 0;
+    float f = 0.0f;
+    if (key == QStringLiteral("show_faces")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_faces = b;
+    } else if (key == QStringLiteral("show_edges")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_edges = b;
+    } else if (key == QStringLiteral("show_points")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_points = b;
+    } else if (key == QStringLiteral("show_blocks")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_blocks = b;
+    } else if (key == QStringLiteral("face_mode")) {
+        if (!preset_parse_int(val, &i) || i < 0 || i > kFaceSolidWire) return false;
+        o.face_mode = i;
+    } else if (key == QStringLiteral("point_shape")) {
+        if (!preset_parse_int(val, &i) || i < 0 || i > kPointDiamond) return false;
+        o.point_shape = i;
+    } else if (key == QStringLiteral("point_size")) {
+        if (!preset_parse_float(val, &f) || !(f > 0.0f) || f > 512.0f) return false;
+        o.point_size = f;
+    } else if (key == QStringLiteral("face_alpha")) {
+        if (!preset_parse_float(val, &f)) return false;
+        o.face_alpha = clamp01(f);
+    } else if (key == QStringLiteral("grad_face")) {
+        if (!preset_parse_int(val, &i) || i < 0 || i > kGradientZ) return false;
+        o.grad_face = i;
+    } else if (key == QStringLiteral("grad_edge")) {
+        if (!preset_parse_int(val, &i) || i < 0 || i > kGradientZ) return false;
+        o.grad_edge = i;
+    } else if (key == QStringLiteral("show_axes")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_axes = b;
+    } else if (key == QStringLiteral("color_by_entity")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.color_by_entity = b;
+    } else if (key == QStringLiteral("colormap")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.colormap = b;
+    } else if (key == QStringLiteral("slice_cell_edges")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.slice_cell_edges = b;
+    } else if (key == QStringLiteral("show_poles")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_poles = b;
+    } else if (key == QStringLiteral("show_normals")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.show_normals = b;
+    } else if (key == QStringLiteral("filter_on")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.filter_on = b;
+    } else if (key == QStringLiteral("filter_lo")) {
+        if (!preset_parse_float(val, &f)) return false;
+        o.filter_lo = clamp01(f);
+    } else if (key == QStringLiteral("filter_hi")) {
+        if (!preset_parse_float(val, &f)) return false;
+        o.filter_hi = clamp01(f);
+    } else if (key == QStringLiteral("pick_mask")) {
+        if (!preset_parse_int(val, &i) || i < 0) return false;
+        o.pick_mask = i;
+    } else if (key == QStringLiteral("line_dotted")) {
+        if (!preset_parse_bool(val, &b)) return false;
+        o.line_dotted = b;
+    } else if (key == QStringLiteral("line_dot_px")) {
+        if (!preset_parse_int(val, &i)) return false;
+        if (i < 2) i = 2;
+        if (i > 64) i = 64;
+        o.line_dot_px = i;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool ViewerWidget::save_preset(const QString& path, bool with_camera, QString* err) const {
+    const QString text = preset_dump(with_camera);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (err) {
+            *err = QString::fromUtf8("无法写入预设: %1 (%2)")
+                       .arg(path, f.errorString());
+        }
+        std::fprintf(stderr, "[preset] save skip: 打不开 %s（%s）\n",
+                     path.toUtf8().constData(), f.errorString().toUtf8().constData());
+        return false;
+    }
+    const QByteArray bytes = text.toUtf8();
+    const qint64 n = f.write(bytes);
+    f.close();
+    if (n != (qint64)bytes.size()) {
+        if (err) *err = QString::fromUtf8("写预设不完整: %1").arg(path);
+        std::fprintf(stderr, "[preset] save skip: 写入不完整 %s\n",
+                     path.toUtf8().constData());
+        return false;
+    }
+    std::fprintf(stderr, "[preset] save %s (%d 字节%s)\n",
+                 path.toUtf8().constData(), (int)bytes.size(),
+                 with_camera ? "，含相机" : "");
+    return true;
+}
+
+QString ViewerWidget::preset_dump(bool with_camera) const {
+    return preset_build_text(opt_, entity_styles_, field_name_, with_camera,
+                             yaw_, pitch_, dist_, target_);
+}
+
+bool ViewerWidget::load_preset(const QString& path, QString* err) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        const QString why = QString::fromUtf8("无法打开预设: %1 (%2)")
+                                .arg(path, f.errorString());
+        if (err) *err = why;
+        std::fprintf(stderr, "[preset] load skip: %s\n", why.toUtf8().constData());
+        return false;
+    }
+    QByteArray raw = f.readAll();
+    f.close();
+    if (raw.startsWith("\xEF\xBB\xBF")) raw.remove(0, 3);   // 记事本写的 UTF-8 BOM
+
+    // 从默认值起解析：预设里缺项时行为可预测，不会把上一份状态混进来。
+    DisplayOptions o = DisplayOptions();
+    std::map<mvw::u32, EntityStyle> styles;
+    QString fieldName;
+    bool haveYaw = false, havePitch = false, haveDist = false, haveTarget = false;
+    float camYaw = 0.0f, camPitch = 0.0f, camDist = 0.0f;
+    float camTarget[3] = { 0.0f, 0.0f, 0.0f };
+    QStringList problems;
+    int known = 0;
+
+    const QList<QByteArray> lines = raw.split('\n');
+    for (int ln = 0; ln < lines.size(); ++ln) {
+        const QString line = QString::fromUtf8(lines[ln]).trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) continue;
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq <= 0) {
+            problems << QString::fromUtf8("第 %1 行不是 key=value: %2").arg(ln + 1).arg(line);
+            continue;
+        }
+        const QString key = line.left(eq).trimmed();
+        const QString val = line.mid(eq + 1).trimmed();
+
+        if (key == QStringLiteral("version")) {
+            int v = 0;
+            if (!preset_parse_int(val, &v)) {
+                problems << QString::fromUtf8("第 %1 行版本号非法: %2").arg(ln + 1).arg(line);
+            } else if (v != 1) {
+                // 版本不认识也继续：认识多少项就恢复多少项
+                problems << QString::fromUtf8("第 %1 行版本=%2（本程序只认 version=1），"
+                                              "按已知字段尽量恢复").arg(ln + 1).arg(v);
+            } else {
+                ++known;
+            }
+            continue;
+        }
+        if (key.startsWith(QStringLiteral("opt."))) {
+            if (preset_apply_opt(o, key.mid(4), val)) ++known;
+            else problems << QString::fromUtf8("第 %1 行字段非法，已跳过: %2")
+                                 .arg(ln + 1).arg(line);
+            continue;
+        }
+        if (key == QStringLiteral("field")) {
+            fieldName = val;
+            ++known;
+            continue;
+        }
+        if (key == QStringLiteral("cam.yaw")) {
+            if (preset_parse_float(val, &camYaw)) haveYaw = true;
+            else problems << QString::fromUtf8("第 %1 行相机偏航角非法: %2").arg(ln + 1).arg(line);
+            continue;
+        }
+        if (key == QStringLiteral("cam.pitch")) {
+            if (preset_parse_float(val, &camPitch)) havePitch = true;
+            else problems << QString::fromUtf8("第 %1 行相机俯仰角非法: %2").arg(ln + 1).arg(line);
+            continue;
+        }
+        if (key == QStringLiteral("cam.dist")) {
+            if (preset_parse_float(val, &camDist) && camDist > 0.0f) haveDist = true;
+            else problems << QString::fromUtf8("第 %1 行相机距离非法: %2").arg(ln + 1).arg(line);
+            continue;
+        }
+        if (key == QStringLiteral("cam.target")) {
+            const QStringList xyz = val.split(QLatin1Char(','));
+            float t[3];
+            bool ok = (xyz.size() == 3);
+            for (int k = 0; ok && k < 3; ++k) ok = preset_parse_float(xyz[k], &t[k]);
+            if (ok) {
+                for (int k = 0; k < 3; ++k) camTarget[k] = t[k];
+                haveTarget = true;
+            } else {
+                problems << QString::fromUtf8("第 %1 行相机原点非法: %2").arg(ln + 1).arg(line);
+            }
+            continue;
+        }
+        if (key == QStringLiteral("style.id")) {
+            // 值形如 "5 color=1,0,0 alpha=0.35 mode=3"
+            const QStringList toks = val.split(QLatin1Char(' '), QString::SkipEmptyParts);
+            bool okId = false;
+            const uint id = toks.isEmpty() ? 0u : toks[0].toUInt(&okId);
+            if (toks.isEmpty() || !okId) {
+                problems << QString::fromUtf8("第 %1 行实体 id 非法: %2").arg(ln + 1).arg(line);
+                continue;
+            }
+            EntityStyle st;      // 默认三项都不覆盖
+            bool bad = false;
+            for (int t = 1; t < toks.size() && !bad; ++t) {
+                const int e2 = toks[t].indexOf(QLatin1Char('='));
+                if (e2 <= 0) { bad = true; break; }
+                const QString k = toks[t].left(e2);
+                const QString v = toks[t].mid(e2 + 1);
+                if (k == QStringLiteral("color")) {
+                    const QStringList rgb = v.split(QLatin1Char(','));
+                    float c[3];
+                    bool cok = (rgb.size() == 3);
+                    for (int q = 0; cok && q < 3; ++q) cok = preset_parse_float(rgb[q], &c[q]);
+                    if (!cok) { bad = true; break; }
+                    st.color_on = true;
+                    st.rgb[0] = clamp01(c[0]);
+                    st.rgb[1] = clamp01(c[1]);
+                    st.rgb[2] = clamp01(c[2]);
+                } else if (k == QStringLiteral("alpha")) {
+                    float a = 0.0f;
+                    if (!preset_parse_float(v, &a)) { bad = true; break; }
+                    st.alpha_on = true;
+                    st.alpha = clamp01(a);
+                } else if (k == QStringLiteral("mode")) {
+                    int m = -1;
+                    const QString mt = v.trimmed().toLower();
+                    if (mt == QStringLiteral("lit"))        m = kFaceLit;
+                    else if (mt == QStringLiteral("flat"))  m = kFaceFlat;
+                    else if (mt == QStringLiteral("wire"))  m = kFaceWire;
+                    else if (mt == QStringLiteral("solid")) m = kFaceSolidWire;
+                    else if (!preset_parse_int(v, &m) || m < 0 || m > kFaceSolidWire) m = -1;
+                    if (m < 0) { bad = true; break; }
+                    st.face_mode = m;
+                } else {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad) {
+                problems << QString::fromUtf8("第 %1 行实体样式非法，已跳过: %2")
+                                .arg(ln + 1).arg(line);
+                continue;
+            }
+            styles[(mvw::u32)id] = st;
+            ++known;
+            continue;
+        }
+        problems << QString::fromUtf8("第 %1 行未知键，已跳过: %2").arg(ln + 1).arg(line);
+    }
+
+    // 相机四项要么齐全、要么不动：半套相机参数比不恢复更让人困惑
+    bool apply_camera = haveYaw && havePitch && haveDist && haveTarget;
+    if ((haveYaw || havePitch || haveDist || haveTarget) && !apply_camera) {
+        problems << QString::fromUtf8("相机参数不完整（需要 yaw/pitch/dist/target 四项），保持当前视角");
+    }
+
+    // 变量按名字找：先精确、再子串（与 --field 同一规则）
+    int fieldIdx = -1;
+    if (!fieldName.isEmpty() && !fields_.empty()) {
+        for (size_t i = 0; i < fields_.size(); ++i) {
+            if (fields_[i].name == fieldName) { fieldIdx = (int)i; break; }
+        }
+        if (fieldIdx < 0) {
+            for (size_t i = 0; i < fields_.size(); ++i) {
+                if (fields_[i].name.contains(fieldName)) { fieldIdx = (int)i; break; }
+            }
+        }
+        if (fieldIdx < 0) {
+            problems << QString::fromUtf8("变量 \"%1\" 不在当前包里，保持当前变量").arg(fieldName);
+        }
+    }
+
+    opt_ = o;
+    show_edges_ = opt_.show_edges;
+    show_points_ = opt_.show_points;
+    entity_styles_ = styles;
+    slice_cell_edges_prev_ = opt_.slice_cell_edges;
+    if (apply_camera) {
+        yaw_ = camYaw;
+        pitch_ = camPitch;
+        dist_ = camDist;
+        target_[0] = camTarget[0];
+        target_[1] = camTarget[1];
+        target_[2] = camTarget[2];
+        emit pivot_changed(target_[0], target_[1], target_[2]);
+    }
+
+    // 变量元数据是纯 CPU 状态，先落定；GL 相关的采样源/切片重建放到下一个块。
+    if (fieldIdx >= 0) {
+        ensure_field_range((size_t)fieldIdx);
+        active_field_ = fieldIdx;
+        field_name_ = fields_[(size_t)fieldIdx].name;
+        field_min_ = fields_[(size_t)fieldIdx].lo;
+        field_max_ = fields_[(size_t)fieldIdx].hi;
+        field_constant_ = !(field_max_ > field_min_);
+        field_valid_ = true;
+        std::fprintf(stderr, "[field] 预设切到 %s（%s）范围 %.4g .. %.4g\n",
+                     field_name_.toUtf8().constData(),
+                     fields_[(size_t)fieldIdx].assoc == kAssocCell ? "单元" : "节点",
+                     (double)field_min_, (double)field_max_);
+    }
+
+    // GL 相关部分统一在一个上下文里做：切片几何、场采样源、法向量
+    if (gl_ok_ && pack_.valid()) {
+        makeCurrent();
+        choose_field_source();
+        if (fieldIdx >= 0 && field_source_ == 0) apply_field_to_vertices();
+        rebuild_slice();
+        if (opt_.show_normals) rebuild_normals();
+        doneCurrent();
+    }
+
+    for (int i = 0; i < problems.size(); ++i)
+        std::fprintf(stderr, "[preset] load warn: %s\n", problems[i].toUtf8().constData());
+    std::fprintf(stderr, "[preset] load %s: %d 项生效，%d 条跳过\n",
+                 path.toUtf8().constData(), known, problems.size());
+    if (err) *err = problems.join(QStringLiteral("\n"));
+    update();
+    return true;
 }
 
 void ViewerWidget::set_show_interior(bool on) {
@@ -1277,27 +1714,42 @@ void ViewerWidget::paintEvent(QPaintEvent* e) {
         const int x = width() - barW - 92;
         const int y = height() - barH - 46;
         if (x > 40 && y > 40) {
-            QLinearGradient g(x, y + barH, x, y);
-            g.setColorAt(0.00, QColor(26, 51, 204));
-            g.setColorAt(0.25, QColor(26, 204, 230));
-            g.setColorAt(0.50, QColor(51, 217, 64));
-            g.setColorAt(0.75, QColor(250, 217, 38));
-            g.setColorAt(1.00, QColor(230, 38, 26));
-            p.fillRect(QRect(x, y, barW, barH), g);
-            p.setPen(QPen(QColor(230, 235, 245, 190), 1.0));
-            p.drawRect(QRect(x, y, barW, barH));
-
             QFont f = p.font();
             f.setPointSizeF(8.0);
             p.setFont(f);
-            for (int i = 0; i <= 4; ++i) {
-                const double t = (double)i / 4.0;
-                const double v = (double)field_min_ + ((double)field_max_ - (double)field_min_) * t;
-                const int yy = y + barH - (int)(t * barH + 0.5);
+            if (field_constant_) {
+                // 常量场没有梯度：单色条 + 一个值，避免 5 档刻度把同一个数
+                // 反复标出来（以前还会因为伪造的上限显示成两个不同的数）。
+                p.fillRect(QRect(x, y, barW, barH), QColor(26, 51, 204));
                 p.setPen(QPen(QColor(230, 235, 245, 190), 1.0));
+                p.drawRect(QRect(x, y, barW, barH));
+                const int yy = y + barH / 2;
                 p.drawLine(x + barW, yy, x + barW + 4, yy);
                 p.setPen(QColor(225, 232, 245, 235));
-                p.drawText(x + barW + 7, yy + 4, QString::number(v, 'g', 4));
+                p.drawText(x + barW + 7, yy + 4,
+                           QString::number((double)field_min_, 'g', 6));
+            } else {
+                QLinearGradient g(x, y + barH, x, y);
+                g.setColorAt(0.00, QColor(26, 51, 204));
+                g.setColorAt(0.25, QColor(26, 204, 230));
+                g.setColorAt(0.50, QColor(51, 217, 64));
+                g.setColorAt(0.75, QColor(250, 217, 38));
+                g.setColorAt(1.00, QColor(230, 38, 26));
+                p.fillRect(QRect(x, y, barW, barH), g);
+                p.setPen(QPen(QColor(230, 235, 245, 190), 1.0));
+                p.drawRect(QRect(x, y, barW, barH));
+
+                const double span = (field_max_ > field_min_)
+                                    ? ((double)field_max_ - (double)field_min_) : 1e-30;
+                for (int i = 0; i <= 4; ++i) {
+                    const double t = (double)i / 4.0;
+                    const double v = (double)field_min_ + span * t;
+                    const int yy = y + barH - (int)(t * barH + 0.5);
+                    p.setPen(QPen(QColor(230, 235, 245, 190), 1.0));
+                    p.drawLine(x + barW, yy, x + barW + 4, yy);
+                    p.setPen(QColor(225, 232, 245, 235));
+                    p.drawText(x + barW + 7, yy + 4, QString::number(v, 'g', 4));
+                }
             }
             p.setPen(QColor(200, 210, 230, 220));
             p.drawText(x, y - 8, field_name_);
@@ -1330,6 +1782,7 @@ void ViewerWidget::build_field_list() {
     field_valid_ = false;
     field_min_ = 0.0f;
     field_max_ = 1.0f;
+    field_constant_ = false;
     field_name_.clear();
     if (!pack_.valid()) return;
 
@@ -1356,11 +1809,17 @@ void ViewerWidget::build_field_list() {
     field_name_ = fields_[pick].name;
     field_min_ = fields_[pick].lo;
     field_max_ = fields_[pick].hi;
+    field_constant_ = !(field_max_ > field_min_);
     field_valid_ = true;
-    std::fprintf(stderr, "[field] 变量 %u 个，默认=%s（%s）范围 %.4g .. %.4g\n",
-                 (unsigned)fields_.size(), field_name_.toUtf8().constData(),
-                 fields_[pick].assoc == kAssocCell ? "单元" : "节点",
-                 (double)field_min_, (double)field_max_);
+    if (field_constant_) {
+        std::fprintf(stderr, "[field] 常量场 %s = %.6g\n",
+                     field_name_.toUtf8().constData(), (double)field_min_);
+    } else {
+        std::fprintf(stderr, "[field] 变量 %u 个，默认=%s（%s）范围 %.4g .. %.4g\n",
+                     (unsigned)fields_.size(), field_name_.toUtf8().constData(),
+                     fields_[pick].assoc == kAssocCell ? "单元" : "节点",
+                     (double)field_min_, (double)field_max_);
+    }
     // 这里不碰显存：几何还没建（或还是上一个包的）。build_scene 末尾会统一落到顶点。
 }
 
@@ -1384,10 +1843,11 @@ void ViewerWidget::ensure_field_range(size_t i) {
         if (v[k] < lo) lo = v[k];
         if (v[k] > hi) hi = v[k];
     }
-    if (!(hi > lo)) hi = lo + 1.0f;
+    // 常量场保持 hi == lo：伪造一个上限会让色标和悬停都显示错误的值域。
     fi.lo = lo;
     fi.hi = hi;
     fi.range_ok = true;
+    if ((int)i == active_field_) field_constant_ = !(hi > lo);
 }
 
 QString ViewerWidget::field_name(int i) const {
@@ -1481,7 +1941,7 @@ float ViewerWidget::field_t_for_cell(u64 cell) const {
     const FieldRecord* fr = pack_.field(fi.rec);
     const float* v = fr ? field_values(fi) : 0;
     if (!fr || !v || cell >= fr->count) return -1.0f;
-    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
+    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1e-30f;
     float t = (v[cell] - fi.lo) / span;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
@@ -1495,7 +1955,7 @@ float ViewerWidget::field_t_for_node(u64 node) const {
     const FieldRecord* fr = pack_.field(fi.rec);
     const float* v = fr ? field_values(fi) : 0;
     if (!fr || !v || node >= fr->count) return -1.0f;
-    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
+    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1e-30f;
     float t = (v[node] - fi.lo) / span;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
@@ -1509,6 +1969,7 @@ bool ViewerWidget::set_active_field(int i) {
     field_name_ = fields_[(size_t)i].name;
     field_min_ = fields_[(size_t)i].lo;
     field_max_ = fields_[(size_t)i].hi;
+    field_constant_ = !(field_max_ > field_min_);
     field_valid_ = true;
     if (gl_ok_) {
         makeCurrent();
@@ -1517,11 +1978,20 @@ bool ViewerWidget::set_active_field(int i) {
         rebuild_slice();
         doneCurrent();
     }
-    std::fprintf(stderr, "[field] 切到 %s（%s）范围 %.4g .. %.4g，采样源=%s\n",
-                 field_name_.toUtf8().constData(),
-                 fields_[(size_t)i].assoc == kAssocCell ? "单元" : "节点",
-                 (double)field_min_, (double)field_max_,
-                 field_source_ == 1 ? "TBO单元" : (field_source_ == 2 ? "TBO节点" : "顶点属性"));
+    if (field_constant_) {
+        std::fprintf(stderr, "[field] 常量场 %s = %.6g\n",
+                     field_name_.toUtf8().constData(), (double)field_min_);
+        std::fprintf(stderr, "[field] 采样源=%s\n",
+                     field_source_ == 1 ? "TBO单元"
+                                        : (field_source_ == 2 ? "TBO节点" : "顶点属性"));
+    } else {
+        std::fprintf(stderr, "[field] 切到 %s（%s）范围 %.4g .. %.4g，采样源=%s\n",
+                     field_name_.toUtf8().constData(),
+                     fields_[(size_t)i].assoc == kAssocCell ? "单元" : "节点",
+                     (double)field_min_, (double)field_max_,
+                     field_source_ == 1 ? "TBO单元"
+                                        : (field_source_ == 2 ? "TBO节点" : "顶点属性"));
+    }
     update();
     return true;
 }
@@ -1670,10 +2140,17 @@ bool ViewerWidget::update_cell_field(const char* name,
     if (active) {
         field_min_ = fi.lo;
         field_max_ = fi.hi;
+        field_constant_ = !(field_max_ > field_min_);
         field_valid_ = true;
         field_name_ = fi.name;
-        std::fprintf(stderr, "[field] 范围 %s = %.6g .. %.6g（局部更新后）\n",
-                     fi.name.toUtf8().constData(), (double)field_min_, (double)field_max_);
+        if (field_constant_) {
+            std::fprintf(stderr, "[field] 常量场 %s = %.6g\n",
+                         fi.name.toUtf8().constData(), (double)field_min_);
+        } else {
+            std::fprintf(stderr, "[field] 范围 %s = %.6g .. %.6g（局部更新后）\n",
+                         fi.name.toUtf8().constData(), (double)field_min_,
+                         (double)field_max_);
+        }
     }
 
     if (gl_ok_) {
@@ -1736,7 +2213,7 @@ void ViewerWidget::apply_field_to_vertices() {
     const FieldRecord* fr = pack_.field(fi.rec);
     const float* vals = fr ? field_values(fi) : 0;
     if (!fr || !vals || fr->count == 0) return;
-    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1.0f;
+    const float span = (fi.hi > fi.lo) ? (fi.hi - fi.lo) : 1e-30f;
     const bool cell_assoc = (fi.assoc == kAssocCell);
     bool warned_no_map = false;
 
@@ -2459,7 +2936,7 @@ int ViewerWidget::select_cells_in_filter() {
     if (cell_sel_.size() != n) cell_sel_.reset(n);
     cell_sel_.clear_all();
 
-    const f64 span = (field_max_ > field_min_) ? ((f64)field_max_ - (f64)field_min_) : 1.0;
+    const f64 span = (field_max_ > field_min_) ? ((f64)field_max_ - (f64)field_min_) : 1e-30;
     const f64 lo = (f64)opt_.filter_lo * span + (f64)field_min_;
     const f64 hi = (f64)opt_.filter_hi * span + (f64)field_min_;
 
@@ -3527,6 +4004,9 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
     if (std::getenv("MVW_EDGE_RED")) {
         edgeSt.color[0] = 1.0f; edgeSt.color[1] = 0.0f; edgeSt.color[2] = 0.0f;
     }
+    // 离散点线（需求 §一 7）：只改线的样式，面/点用各自的 DrawStyle，默认 dotted=0。
+    edgeSt.dotted = opt_.line_dotted ? 1 : 0;
+    edgeSt.dot_period = (float)opt_.line_dot_px;
 
     DrawStyle pointSt;
     pointSt.shade = kShadeFlat;
@@ -3550,6 +4030,55 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
         if (e >= entity_visible_.size()) return true;
         return entity_visible_[(size_t)e] != 0;
     };
+
+    // ---- 点抽稀（R5）：全局抽样预算 ----
+    // demo.mvpack 约 90 万节点，4px 点精灵全画会覆盖 97% 的视口（实测），
+    // 看起来就是整屏橙色。这里按“本帧要画的所有点数”算一个 GPU 端步长：
+    // 只保留 gl_VertexID % stride == 0 的点，CPU 数据与点大小都不动。
+    //
+    // 这是全局预算：近景也不再全量（Full LOD 块同样抽样），否则 demo 在
+    // dist_scale=0.30 时几乎所有块都是 Full，会再次铺满整个视口。
+    // 需要全量点时用 MVW_POINT_BUDGET=2000000 之类把预算调大。
+    //
+    // 预算 20000：demo 的 03 步实测点橙色占 11.4%、背景占 76.5%，
+    // 既能看到点分布，又不糊屏；60000 时点色升到 28.9%，明显过密。
+    static const size_t kPointBudget = 20000;
+    size_t point_budget = kPointBudget;
+    if (const char* e = std::getenv("MVW_POINT_BUDGET")) {
+        const long v = std::atol(e);
+        if (v > 0) point_budget = (size_t)v;
+    }
+    size_t point_total = 0;
+    if (opt_.show_points) {
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            const u32 b = reqs[i].block;
+            if (b >= geoms_.size()) continue;
+            const GeomSet& g = geoms_[b];
+            if (!g.point.vao || !ent_visible(g.ent_point)) continue;
+            point_total += (size_t)g.point.index_count;
+        }
+    }
+    int point_stride = 1;
+    if (point_total > point_budget) {
+        point_stride = (int)((point_total + point_budget - 1) / point_budget);
+    }
+    if (point_stride < 1) point_stride = 1;
+    // 只在显式打开调试时打印；total=0 表示没有可画的点，不打印。
+    if (std::getenv("MVW_POINT_DEBUG") && point_total > 0) {
+        static unsigned long long dbg_total = ~0ull;
+        static int dbg_stride = -1;
+        static unsigned long long dbg_budget = ~0ull;
+        if (dbg_total != (unsigned long long)point_total ||
+            dbg_stride != point_stride ||
+            dbg_budget != (unsigned long long)point_budget) {
+            std::fprintf(stderr, "[points] total=%llu stride=%d budget=%llu\n",
+                         (unsigned long long)point_total, point_stride,
+                         (unsigned long long)point_budget);
+            dbg_total = (unsigned long long)point_total;
+            dbg_stride = point_stride;
+            dbg_budget = (unsigned long long)point_budget;
+        }
+    }
 
     for (int pass = 0; pass < 2; ++pass) {
         // 旧的“全局线框 + 非结构网格”回退会在面开关关闭时也画三角形线框，
@@ -3610,7 +4139,7 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                         st.field_source = field_source_;
                         st.field_tex = field_tbo_[(size_t)active_field_].tbo.tex;
                         st.field_lo = field_min_;
-                        st.field_span = field_max_ - field_min_;
+                        st.field_span = (field_max_ > field_min_) ? (field_max_ - field_min_) : 1e-30f;
                         if (field_source_ == 1) {
                             const u32 rec = (fl < 3) ? fg.rec[fl] : 0xFFFFFFFFu;
                             if (rec < cell_tri_base_.size() &&
@@ -3695,9 +4224,13 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                     }
                 }
             }
-            if (opt_.show_points && lod == 2 && g.point.vao && ent_visible(g.ent_point)) {
+            // 网格点在所有 LOD 都画：以前只在 lod==2（近距离）显示，
+            // 中远景勾“网格点”什么都看不到。点几何只有一级，VAO 有效就直接用。
+            if (opt_.show_points && g.point.vao && ent_visible(g.ent_point)) {
                 const EntityStyle peff = effective_entity_style(g.ent_point);
                 DrawStyle pst = pointSt;
+                // 所有块统一使用全局抽样步长（近景也不豁免，见上面的预算注释）。
+                pst.point_stride = point_stride;
                 const float pa = peff.alpha_on ? peff.alpha : 1.0f;
                 pst.alpha = pa;
                 pst.depth_write = (pa >= 0.999f);
@@ -3899,13 +4432,28 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
 
     // 透明面最后画：先不透明、后混合。全局 face_alpha<1 的组和“实体自己 alpha<1”
     // 的组都走这里；不透明组已经在 pass 0 画过，这里跳过。
+    //
+    // 透明必须按视深从远到近画，否则两个半透明实体穿插时前后关系是错的。
+    // FaceGroup 没有独立包围盒，逐组求质心要扫顶点；这里用块 bbox 中心
+    // 到相机的距离，同块内的组用 (block, fi) 升序做稳定 tiebreak，
+    // 避免帧间抖动。排序只影响透明队列，不透明路径保持原样。
     if (opt_.show_faces) {
+        struct TranspGroup {
+            double dist2;
+            u32    block;
+            size_t fi;
+            int    lod;      // 捕获时选定的那一级几何，绘制时必须用同一级
+        };
+        std::vector<TranspGroup> tg;
+        const float cp_eye = std::cos(pitch_), sp_eye = std::sin(pitch_);
+        const double eye[3] = {
+            (double)target_[0] + (double)dist_ * cp_eye * std::cos(yaw_),
+            (double)target_[1] + (double)dist_ * sp_eye,
+            (double)target_[2] + (double)dist_ * cp_eye * std::sin(yaw_)
+        };
         for (size_t i = 0; i < reqs.size(); ++i) {
             const u32 b = reqs[i].block;
             if (b >= geoms_.size()) continue;
-            int lod = 2 - (int)reqs[i].lod;
-            if (lod > 2) lod = 2;
-            if (lod < 0) lod = 0;
             const GeomSet& g = geoms_[b];
             for (size_t fi = 0; fi < g.faces.size(); ++fi) {
                 const FaceGroup& fg = g.faces[fi];
@@ -3916,27 +4464,71 @@ void ViewerWidget::draw_frame(const Mat4& vp) {
                 const bool sel = selected_.contains((unsigned)fg.ent);
                 const float ea = sel ? 1.0f : (ceff.alpha_on ? ceff.alpha : opt_.face_alpha);
                 if (ea >= 0.999f) continue;        // 不透明组已经画过
-                int fl = lod;
+                int fl = 2 - (int)reqs[i].lod;
+                if (fl > 2) fl = 2;
+                if (fl < 0) fl = 0;
                 while (fl > 0 && fg.h[fl].vao == 0) --fl;
                 if (!fg.h[fl].vao) continue;
 
-                DrawStyle st = faceSt;
-                st.shade = (mode == kFaceLit) ? kShadeLit : kShadeFlat;
-                st.alpha = ea;
-                st.depth_write = false;
-                st.wire_tri = false;
-                st.no_cull = !cull_faces_;
-                if (ceff.color_on) {
-                    st.color[0] = ceff.rgb[0]; st.color[1] = ceff.rgb[1]; st.color[2] = ceff.rgb[2];
-                } else if (opt_.color_by_entity) {
-                    float rgb[3];
-                    entity_color(fg.ent, rgb);
-                    st.color[0] = rgb[0]; st.color[1] = rgb[1]; st.color[2] = rgb[2];
-                } else {
-                    st.color[0] = 0.62f; st.color[1] = 0.72f; st.color[2] = 0.85f;
+                double cx = eye[0], cy = eye[1], cz = eye[2];
+                if (b < block_box_.size() && !block_box_[b].empty()) {
+                    const Vec3d c = block_box_[b].center();
+                    cx = c.x; cy = c.y; cz = c.z;
                 }
-                dev_.draw_styled(fg.h[fl], kPrimTriangles, st);
+                const double dx = cx - eye[0], dy = cy - eye[1], dz = cz - eye[2];
+                TranspGroup item;
+                item.dist2 = dx * dx + dy * dy + dz * dz;
+                item.block = b;
+                item.fi = fi;
+                item.lod = fl;
+                tg.push_back(item);
             }
+        }
+
+        static const size_t kTranspSortMax = 20000;
+        if (tg.size() > kTranspSortMax) {
+            static bool warned = false;
+            if (!warned) {
+                std::fprintf(stderr, "[transparent] 组数过多（%zu），跳过排序\n", tg.size());
+                warned = true;
+            }
+        } else {
+            std::sort(tg.begin(), tg.end(), [](const TranspGroup& a, const TranspGroup& b) {
+                if (a.dist2 != b.dist2) return a.dist2 > b.dist2;   // 远 → 近
+                if (a.block != b.block) return a.block < b.block;
+                return a.fi < b.fi;
+            });
+        }
+
+        for (size_t i = 0; i < tg.size(); ++i) {
+            const u32 b = tg[i].block;
+            if (b >= geoms_.size()) continue;
+            const GeomSet& g = geoms_[b];
+            if (tg[i].fi >= g.faces.size()) continue;
+            const FaceGroup& fg = g.faces[tg[i].fi];
+            const EntityStyle ceff = effective_entity_style(fg.ent);
+            const int mode = (ceff.face_mode >= 0) ? ceff.face_mode : opt_.face_mode;
+            const bool sel = selected_.contains((unsigned)fg.ent);
+            const float ea = sel ? 1.0f : (ceff.alpha_on ? ceff.alpha : opt_.face_alpha);
+            const int fl = tg[i].lod;
+            if (!fg.h[fl].vao) continue;
+
+            DrawStyle st = faceSt;
+            st.shade = (mode == kFaceLit) ? kShadeLit : kShadeFlat;
+            st.alpha = ea;
+            st.depth_write = false;
+            st.wire_tri = false;
+            st.no_cull = !cull_faces_;
+            if (ceff.color_on) {
+                st.color[0] = ceff.rgb[0]; st.color[1] = ceff.rgb[1]; st.color[2] = ceff.rgb[2];
+            } else if (opt_.color_by_entity) {
+                float rgb[3];
+                entity_color(fg.ent, rgb);
+                st.color[0] = rgb[0]; st.color[1] = rgb[1]; st.color[2] = rgb[2];
+            } else {
+                st.color[0] = 0.62f; st.color[1] = 0.72f; st.color[2] = 0.85f;
+            }
+            dev_.draw_styled(fg.h[fl], kPrimTriangles, st);
         }
     }
 }
@@ -4523,8 +5115,9 @@ bool ViewerWidget::pick_at(int px, int py, PickResult* out) {
 // 做法：把可见块的 12 条包围盒棱投影到屏幕，取每条棱的中点像素；
 // 对每个候选点先用“线+面”掩码确认这里本来有几何（否则不算同像素），
 // 再用“块+线+面”掩码确认块把几何抢了过来。找到一对就算通过。
-bool ViewerWidget::self_test_block_priority() {
+bool ViewerWidget::self_test_block_priority(bool* covered_out) {
     if (!loaded_ || block_box_.empty()) {
+        if (covered_out) *covered_out = false;
         std::fprintf(stderr, "[pick] --- block_over_edge 0,0 kind=0 FAIL（没有块）\n");
         return false;
     }
@@ -4585,8 +5178,8 @@ bool ViewerWidget::self_test_block_priority() {
     u32 got_block = 0xFFFFFFFFu;
     int got_edge = -1, geom_kind = 0;
     bool geom_nofilter = false;
-    bool overlap = false;
-    bool pass = false;
+    bool covered = false;    // 真的找到了“块框棱与几何同像素”的样本
+    bool block_ok = false;   // 该像素上块确实抢在几何前面
     for (size_t i = 0; i < cands.size(); ++i) {
         // 这个像素本来有没有线/面？没有就不是“同像素”，换下一条棱。
         // 注意：pick_at 的 ID 渲染带“射线-块预筛”，块轮廓线上的点正好是
@@ -4623,13 +5216,13 @@ bool ViewerWidget::self_test_block_priority() {
         got_kind = r.kind; got_block = r.block_id;
         got_edge = cands[i].edge; geom_kind = g.kind;
         geom_nofilter = nofilter;
-        overlap = true;
-        pass = true;
+        covered = true;
+        block_ok = true;
         break;
     }
-    if (!pass) {
-        // 一条“几何同像素”的棱都没找到（例如块框悬空）：退一步只验证块框本身，
-        // 打印里 几何=0 就是提醒这次没覆盖到重叠情形。
+    if (!block_ok) {
+        // 一条“几何同像素”的棱都没找到（例如块框悬空）：退一步只验证块框本身。
+        // 这不等于通过——covered 仍为 false，返回值与打印都会明确标成 SKIP。
         for (size_t i = 0; i < cands.size(); ++i) {
             pick_geom_t_ = -1.0;
             PickResult be;
@@ -4641,25 +5234,33 @@ bool ViewerWidget::self_test_block_priority() {
                 got_px = cands[i].px; got_py = cands[i].py;
                 got_kind = r.kind; got_block = r.block_id;
                 got_edge = cands[i].edge;
-                pass = true;
+                block_ok = true;
                 break;
             }
         }
     }
 
-    std::fprintf(stderr, "[pick] --- block_over_edge %d,%d kind=%d %s\n",
-                 got_px, got_py, got_kind, pass ? "PASS" : "FAIL");
-    if (got_edge >= 0) {
+    if (covered) {
+        std::fprintf(stderr, "[pick] --- block_over_edge %d,%d kind=%d %s\n",
+                     got_px, got_py, got_kind, block_ok ? "PASS" : "FAIL");
+        if (got_edge >= 0) {
+            std::fprintf(stderr,
+                         "[pick]  block_over_edge 块=%u 棱=%d 几何=%d%s（0=无）候选=%d\n",
+                         got_block, got_edge, geom_kind,
+                         geom_nofilter ? "（免预筛复核）" : "", (int)cands.size());
+        }
+    } else {
+        // 没找到重叠样本就不能算通过：以前这里会假 PASS，验收脚本被误导。
         std::fprintf(stderr,
-                     "[pick]  block_over_edge 块=%u 棱=%d 几何=%d%s（0=无）候选=%d%s\n",
-                     got_block, got_edge, geom_kind,
-                     geom_nofilter ? "（免预筛复核）" : "", (int)cands.size(),
-                     overlap ? "" : " 未覆盖几何重叠");
+                     "[pick] --- block_over_edge SKIP 未找到块框与几何同像素的样本\n");
+        std::fprintf(stderr, "[pick]  block_over_edge 候选=%d（仅验证块框）\n",
+                     (int)cands.size());
     }
 
+    if (covered_out) *covered_out = covered;
     opt_ = saved;
     update();
-    return pass;
+    return covered && block_ok;
 }
 
 void ViewerWidget::update_hover(int px, int py) {

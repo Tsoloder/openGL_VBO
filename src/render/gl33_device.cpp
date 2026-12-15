@@ -75,8 +75,9 @@ Mat4 mat4_look_at(const Vec3f& eye, const Vec3f& center, const Vec3f& up) {
 // ---------------------------------------------------------------------------
 DrawStyle::DrawStyle()
     : shade(kShadeLit), gradient(kGradientOff), point_shape(kPointDot),
-      point_size(4.0f), line_width(1.0f), alpha(1.0f),
+      point_size(4.0f), point_stride(1), line_width(1.0f), alpha(1.0f),
       depth_write(true), depth_test(true), scalar_mode(0), wire_tri(false), no_cull(false),
+      dotted(0), dot_period(4.0f),
       filter_on(0), filter_lo(0.0f), filter_hi(1.0f),
       field_source(0), field_tex(0), cell_tex(0), node_tex(0),
       cell_base(0), node_base(0), field_lo(0.0f), field_span(1.0f) {
@@ -101,6 +102,9 @@ static const char* kVS =
     "uniform vec3  uOrigin;\n"
     "uniform vec3  uExtent;\n"
     "uniform float uPointSize;\n"
+    // 点抽稀：每 stride 个顶点只保留 1 个，其余推到裁剪空间外。
+    // 1 = 不抽稀；只对点图元生效（非点图元由 draw_styled 统一传 1）。
+    "uniform int   uPointStride;\n"
     // TBO 采样：节点场按 gl_VertexID（索引绘制时等于局部顶点号）查顶点→节点表
     "uniform int   uFieldSrc;\n"
     "uniform samplerBuffer  uFieldTex;\n"
@@ -111,6 +115,11 @@ static const char* kVS =
     "out vec3 vWorld;\n"
     "out float vScalar;\n"
     "void main() {\n"
+    "    if (uPointStride > 1 && (gl_VertexID % uPointStride) != 0) {\n"
+    "        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+    "        gl_PointSize = 0.0;\n"
+    "        return;\n"
+    "    }\n"
     "    vec3 p = uOrigin + aQ * uExtent;\n"
     "    vWorld = p;\n"
     "    float s = aScalar;\n"
@@ -138,6 +147,10 @@ static const char* kFS =
     "uniform int   uShade;\n"         // 0 lit / 1 flat
     "uniform int   uPointShape;\n"
     "uniform int   uIsPoint;\n"
+    // 离散点线（需求 §一 7）：按屏幕像素做二维点阵裁剪，每 p×p 格只留左上 2×2。
+    // 点图元由 draw_styled 统一传 uDotted=0，所以这里只走非点分支。
+    "uniform int   uDotted;\n"
+    "uniform float uDotPeriod;\n"
     "uniform float uAlpha;\n"
     "uniform int   uScalarMode;\n"      // 0 off / 1 rainbow
     "uniform int   uFilterOn;\n"
@@ -171,6 +184,12 @@ static const char* kFS =
     "            keep = abs(c.x) + abs(c.y) <= 0.95;\n"
     "        }\n"
     "        if (!keep) discard;\n"
+    "    } else if (uDotted > 0) {\n"
+    // 只在每个 p×p 格子的左上 2×2 保留：线变成规则点列。
+    // 模运算与线方向无关，斜线上的点列会略偏斜，这是可接受的近似。
+    "        float p = max(uDotPeriod, 2.0);\n"
+    "        vec2 m = mod(floor(gl_FragCoord.xy), p);\n"
+    "        if (m.x > 1.0 || m.y > 1.0) discard;\n"
     "    }\n"
     "    float scalar = vScalar;\n"
     "    if (uFieldSrc == 1) {\n"
@@ -227,7 +246,9 @@ static gl::GLuint compile_shader(const gl::Api& gl, gl::GLenum type, const char*
 RenderDevice::RenderDevice()
     : ready_(false), prog_(0), u_mvp_(-1), u_origin_(-1), u_extent_(-1), u_color_(-1),
       u_color2_(-1), u_gradient_(-1), u_grad_min_(-1), u_grad_max_(-1), u_shade_(-1),
-      u_point_shape_(-1), u_is_point_(-1), u_point_size_(-1), u_alpha_(-1),
+      u_point_shape_(-1), u_is_point_(-1), u_point_size_(-1), u_point_stride_(-1),
+      u_dotted_(-1), u_dot_period_(-1),
+      u_alpha_(-1),
       u_scalar_mode_(-1), u_filter_on_(-1), u_filter_lo_(-1), u_filter_hi_(-1),
       u_field_src_(-1), u_field_lo_(-1), u_field_span_(-1),
       u_cell_base_(-1), u_node_base_(-1),
@@ -280,6 +301,9 @@ Status RenderDevice::init(gl::ProcResolver resolver) {
     u_point_shape_ = api_.GetUniformLocation(prog_, "uPointShape");
     u_is_point_    = api_.GetUniformLocation(prog_, "uIsPoint");
     u_point_size_  = api_.GetUniformLocation(prog_, "uPointSize");
+    u_point_stride_ = api_.GetUniformLocation(prog_, "uPointStride");
+    u_dotted_      = api_.GetUniformLocation(prog_, "uDotted");
+    u_dot_period_  = api_.GetUniformLocation(prog_, "uDotPeriod");
     u_alpha_       = api_.GetUniformLocation(prog_, "uAlpha");
     u_scalar_mode_ = api_.GetUniformLocation(prog_, "uScalarMode");
     u_filter_on_   = api_.GetUniformLocation(prog_, "uFilterOn");
@@ -552,6 +576,13 @@ void RenderDevice::draw_styled(const GeometryHandle& h, Primitive prim,
     api_.Uniform1i(u_point_shape_, style.point_shape);
     api_.Uniform1i(u_is_point_, prim == kPrimPoints ? 1 : 0);
     api_.Uniform1f(u_point_size_, style.point_size > 0.0f ? style.point_size : 4.0f);
+    // 非点图元永远 stride=1，避免线框/三角形被抽稀逻辑误伤
+    api_.Uniform1i(u_point_stride_,
+                   (prim == kPrimPoints && style.point_stride > 1) ? style.point_stride : 1);
+    // 离散点只对线生效：点有自己的形状裁剪，面不能被打洞。
+    // 这里必须显式给 0，否则上一次画线留下的值会残留到面/点上。
+    api_.Uniform1i(u_dotted_, (prim == kPrimLines) ? style.dotted : 0);
+    api_.Uniform1f(u_dot_period_, style.dot_period > 0.0f ? style.dot_period : 4.0f);
     api_.Uniform1f(u_alpha_, style.alpha);
     api_.Uniform1i(u_scalar_mode_, style.scalar_mode);
     api_.Uniform1i(u_filter_on_, style.filter_on);

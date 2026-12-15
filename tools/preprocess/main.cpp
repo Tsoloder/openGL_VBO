@@ -56,6 +56,114 @@ static void usage(const char* exe) {
         exe);
 }
 
+// 三条入口（合成网格 / CGNS / OpenFOAM）共用的写后校验。
+// expect_cells == 0 表示不校验覆盖单元数（非结构包的单元数以包头为准）。
+// 返回 0 = 通过，1 = 失败；最后一行固定 [verify] OK 或 [verify] FAIL: 原因。
+static int verify_pack(const char* path, u64 expect_cells) {
+    PackReader rd;
+    Status st = rd.open(path);
+    if (st != kOk) {
+        std::printf("[verify] FAIL: 无法打开 %s: %s\n", path, status_name(st));
+        return 1;
+    }
+    std::printf("[verify] version=%u blocks=%u fields=%u cells=%llu\n",
+                rd.header().version, rd.block_count(), rd.field_count(),
+                (unsigned long long)rd.header().cell_count);
+
+    u64 sum_cells = 0, sum_verts = 0, sum_idx = 0;
+    u32 face_l0 = 0, edge_l0 = 0, point_rec = 0;
+    // 一个逻辑块可能按 BC 拆成多条面 L0 记录，它们覆盖的是同一批单元：
+    // 按块号取最大值再求和，避免重复计数（结构化包一方向一条记录，6 倍虚高）。
+    std::map<u32, u64> cells_by_block;
+    for (u32 i = 0; i < rd.block_count(); ++i) {
+        const BlockRecord* br = rd.block(i);
+        if (!br) { std::printf("[verify] FAIL: 第 %u 条记录缺失\n", i); return 1; }
+        sum_verts += br->vertex_bytes;
+        sum_idx   += br->index_bytes;
+        if (rd.block_vertex(i) == 0) {
+            std::printf("[verify] FAIL: 第 %u 条记录顶点指针为空\n", i);
+            return 1;
+        }
+        if (br->kind == kGeomFace && br->lod == 0) {
+            u64& bcov = cells_by_block[br->id];
+            if (br->cell_count > bcov) bcov = br->cell_count;
+            ++face_l0;
+        }
+        if (br->kind == kGeomEdge && br->lod == 0) ++edge_l0;
+        if (br->kind == kGeomPoint) ++point_rec;
+    }
+    for (std::map<u32, u64>::const_iterator it = cells_by_block.begin();
+         it != cells_by_block.end(); ++it)
+        sum_cells += it->second;
+
+    // 场检查：不绑死具体名字（OpenFOAM/CGNS 可能没有场，名字也各不相同）。
+    if (rd.field_count() > 0) {
+        const FieldRecord* fr = rd.field(0);
+        if (!fr || rd.field_data(0) == 0 || fr->bytes == 0) {
+            std::printf("[verify] FAIL: 第一条场记录不可用\n");
+            return 1;
+        }
+        std::printf("[verify] field[0] name=%s bytes=%llu\n",
+                    fr->name, (unsigned long long)fr->bytes);
+    } else {
+        std::printf("[verify] 无场数据（跳过场检查）\n");
+    }
+
+    std::printf("[verify] 记录 %u 条（面L0 %u / 边L0 %u / 点 %u）逻辑块 %u\n",
+                rd.block_count(), face_l0, edge_l0, point_rec,
+                rd.header().max_block_id);
+    if (expect_cells != 0) {
+        const u32 nblock = rd.header().max_block_id;
+        // 合成结构化包的面 L0 只按“贴着外表面的块”方向各写一条记录，
+        // 内部块没有面组。所以只有每块都带面组时才要求全量覆盖。
+        const bool full_cover = (cells_by_block.size() == (size_t)nblock);
+        if (full_cover) {
+            std::printf("[verify] 覆盖单元=%llu（应为 %llu）  顶点 %.1f MB  索引 %.1f MB\n",
+                        (unsigned long long)sum_cells,
+                        (unsigned long long)expect_cells,
+                        (double)sum_verts / 1048576.0,
+                        (double)sum_idx / 1048576.0);
+        } else {
+            std::printf("[verify] 覆盖单元=%llu（面 L0 覆盖 %llu/%u 块，不比对全量 %llu）"
+                        "  顶点 %.1f MB  索引 %.1f MB\n",
+                        (unsigned long long)sum_cells,
+                        (unsigned long long)cells_by_block.size(), nblock,
+                        (unsigned long long)expect_cells,
+                        (double)sum_verts / 1048576.0,
+                        (double)sum_idx / 1048576.0);
+        }
+        if (rd.header().cell_count != expect_cells) {
+            std::printf("[verify] FAIL: 包头单元数 %llu 与网格单元数 %llu 不一致\n",
+                        (unsigned long long)rd.header().cell_count,
+                        (unsigned long long)expect_cells);
+            return 1;
+        }
+        if (cells_by_block.size() > (size_t)nblock) {
+            std::printf("[verify] FAIL: 面 L0 覆盖的逻辑块数(%llu)多于逻辑块数(%u)\n",
+                        (unsigned long long)cells_by_block.size(), nblock);
+            return 1;
+        }
+        if (full_cover) {
+            if (sum_cells != expect_cells) {
+                std::printf("[verify] FAIL: 单元覆盖不完整，存在空洞\n");
+                return 1;
+            }
+        } else if (sum_cells == 0 || sum_cells > expect_cells) {
+            std::printf("[verify] FAIL: 面 L0 覆盖单元数(%llu)超出包头总数(%llu)\n",
+                        (unsigned long long)sum_cells,
+                        (unsigned long long)rd.header().cell_count);
+            return 1;
+        }
+    } else {
+        std::printf("[verify] 覆盖单元=%llu（不校验覆盖数）  顶点 %.1f MB  索引 %.1f MB\n",
+                    (unsigned long long)sum_cells,
+                    (double)sum_verts / 1048576.0,
+                    (double)sum_idx / 1048576.0);
+    }
+    std::printf("[verify] OK\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
 #if defined(_WIN32)
     g_saved_cp = ::GetConsoleOutputCP();
@@ -106,6 +214,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("完成: %s\n", out_path);
+        if (verify) {
+            if (verify_pack(out_path, 0) != 0) return 1;
+        }
         return 0;
     }
 
@@ -120,6 +231,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("完成: %s\n", out_path);
+        if (verify) {
+            if (verify_pack(out_path, 0) != 0) return 1;
+        }
         return 0;
     }
     HexGridSpec spec;
@@ -894,48 +1008,7 @@ int main(int argc, char** argv) {
 
     // ---- 校验 ----
     if (verify) {
-        PackReader rd;
-        st = rd.open(out_path);
-        if (st != kOk) {
-            std::printf("校验失败，无法打开: %s\n", status_name(st));
-            return 1;
-        }
-        std::printf("[verify] version=%u blocks=%u fields=%u cells=%llu\n",
-                    rd.header().version, rd.block_count(), rd.field_count(),
-                    (unsigned long long)rd.header().cell_count);
-
-        u64 sum_cells = 0, sum_verts = 0, sum_idx = 0;
-        u32 face_l0 = 0, edge_l0 = 0, point_rec = 0;
-        for (u32 i = 0; i < rd.block_count(); ++i) {
-            const BlockRecord* br = rd.block(i);
-            if (!br) { std::printf("[verify] 第 %u 条记录缺失\n", i); return 1; }
-            sum_verts += br->vertex_bytes;
-            sum_idx   += br->index_bytes;
-            if (rd.block_vertex(i) == 0) { std::printf("[verify] 第 %u 条记录顶点指针为空\n", i); return 1; }
-            if (br->kind == kGeomFace && br->lod == 0) { sum_cells += br->cell_count; ++face_l0; }
-            if (br->kind == kGeomEdge && br->lod == 0) ++edge_l0;
-            if (br->kind == kGeomPoint) ++point_rec;
-        }
-        const FieldRecord* fp = rd.find_field("pressure");
-        if (!fp) { std::printf("[verify] 找不到 pressure 场\n"); return 1; }
-
-        std::printf("[verify] 记录 %u 条（面L0 %u / 边L0 %u / 点 %u）逻辑块 %u\n",
-                    rd.block_count(), face_l0, edge_l0, point_rec,
-                    rd.header().max_block_id);
-        std::printf("[verify] 覆盖单元=%llu（应为 %llu）  顶点 %.1f MB  索引 %.1f MB\n",
-                    (unsigned long long)sum_cells,
-                    (unsigned long long)grid.cell_count(),
-                    (double)sum_verts / 1048576.0,
-                    (double)sum_idx / 1048576.0);
-        if (sum_cells != grid.cell_count()) {
-            std::printf("[verify] 单元覆盖不完整，存在空洞\n");
-            return 1;
-        }
-        if (face_l0 != rd.header().max_block_id) {
-            std::printf("[verify] 面 L0 记录数与逻辑块数不一致\n");
-            return 1;
-        }
-        std::printf("[verify] OK\n");
+        if (verify_pack(out_path, grid.cell_count()) != 0) return 1;
     }
 
     std::printf("总耗时 %.2fs\n", now_seconds() - t0);

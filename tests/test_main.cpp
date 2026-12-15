@@ -562,6 +562,125 @@ static void test_openfoam() {
 }
 
 // ---------------------------------------------------------------------------
+// R6：从 6 个四边形面反推 CGNS hex 角点顺序。
+// 单位立方体（与 of_test 相同）→ 8 个节点必须正好是 0..7，体积 1。
+// ---------------------------------------------------------------------------
+static void make_cube_face_mesh(OpenFoamMesh& m, const int face_order[6],
+                                bool reverse_rings) {
+    const f64 cube[8][3] = {
+        { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
+        { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 }
+    };
+    // OpenFOAM canonical 绕序：底面的法向朝外（0 3 2 1），与 CGNS 的 0 1 2 3 相反
+    static const u32 faces[6][4] = {
+        { 0, 3, 2, 1 }, { 4, 5, 6, 7 }, { 0, 1, 5, 4 },
+        { 1, 2, 6, 5 }, { 2, 3, 7, 6 }, { 3, 0, 4, 7 }
+    };
+    m = OpenFoamMesh();
+    for (u32 i = 0; i < 8; ++i) {
+        m.points.push_back(cube[i][0]);
+        m.points.push_back(cube[i][1]);
+        m.points.push_back(cube[i][2]);
+    }
+    m.face_offsets.push_back(0);
+    for (int f = 0; f < 6; ++f) {
+        const int fi = face_order[f];
+        for (int k = 0; k < 4; ++k) {
+            const int kk = reverse_rings ? (3 - k) : k;
+            m.face_verts.push_back(faces[fi][kk]);
+        }
+        m.face_offsets.push_back((u32)m.face_verts.size());
+        m.face_owner.push_back(0);
+        m.face_neighbour.push_back(0xFFFFFFFFu);
+    }
+}
+
+static void test_openfoam_hex_cells() {
+    std::printf("[openfoam-hex]\n");
+
+    const int order[6] = { 0, 1, 2, 3, 4, 5 };
+    {
+        OpenFoamMesh m;
+        make_cube_face_mesh(m, order, false);
+        std::vector<u32> off, nodes, ids;
+        u64 hexc = 0, skipped = 0;
+        CHECK_EQ(openfoam_hex_cells(m, off, nodes, ids, hexc, skipped), (int)kOk);
+        CHECK_EQ(hexc, 1);
+        CHECK_EQ(skipped, 0);
+        CHECK_EQ(nodes.size(), 8u);
+        if (nodes.size() == 8) {
+            std::printf("  hex nodes = %u %u %u %u | %u %u %u %u\n",
+                        nodes[0], nodes[1], nodes[2], nodes[3],
+                        nodes[4], nodes[5], nodes[6], nodes[7]);
+            bool same = true;
+            for (u32 i = 0; i < 8; ++i) if (nodes[i] != i) same = false;
+            CHECK(same);                       // 与 CGNS 模板顺序一致
+            CellQualityFlags qf;
+            CellQuality q;
+            CHECK_EQ(compute_cell_quality(off, nodes, m.points, qf, q), (int)kOk);
+            if (q.volume.size() == 1) {
+                std::printf("  hex vol=%.9f jac=%.6f\n",
+                            (double)q.volume[0], (double)q.jacobian[0]);
+                CHECK(std::fabs((f64)q.volume[0] - 1.0) < 1e-9);
+                CHECK(q.jacobian[0] > 0.0f);   // 角点顺序必须是右手系
+            }
+        }
+    }
+
+    // 打乱面的输入顺序 + 每个面环倒着写：结果必须一样
+    const int shuffled[6] = { 3, 0, 5, 2, 4, 1 };
+    {
+        OpenFoamMesh m;
+        make_cube_face_mesh(m, shuffled, true);
+        std::vector<u32> off, nodes, ids;
+        u64 hexc = 0, skipped = 0;
+        CHECK_EQ(openfoam_hex_cells(m, off, nodes, ids, hexc, skipped), (int)kOk);
+        CHECK_EQ(hexc, 1);
+        CHECK_EQ(skipped, 0);
+        CHECK_EQ(nodes.size(), 8u);
+        if (nodes.size() == 8) {
+            bool same = true;
+            for (u32 i = 0; i < 8; ++i) if (nodes[i] != i) same = false;
+            CHECK(same);
+            CellQualityFlags qf;
+            CellQuality q;
+            CHECK_EQ(compute_cell_quality(off, nodes, m.points, qf, q), (int)kOk);
+            if (q.volume.size() == 1)
+                CHECK(std::fabs((f64)q.volume[0] - 1.0) < 1e-9);
+        }
+    }
+
+    // 不是 6 个面：跳过并计数，不崩
+    {
+        OpenFoamMesh m;
+        make_cube_face_mesh(m, order, false);
+        m.face_offsets.pop_back();          // 只剩 5 个面
+        m.face_owner.pop_back();
+        m.face_neighbour.pop_back();
+        m.face_verts.resize(m.face_offsets.back());
+        std::vector<u32> off, nodes, ids;
+        u64 hexc = 0, skipped = 0;
+        CHECK_EQ(openfoam_hex_cells(m, off, nodes, ids, hexc, skipped), (int)kOk);
+        CHECK_EQ(hexc, 0);
+        CHECK_EQ(skipped, 1);
+        CHECK(off.size() == 1 && nodes.empty() && ids.empty());
+    }
+
+    // 没有 owner：空表、skipped = cell_count、不报错
+    {
+        OpenFoamMesh m;
+        make_cube_face_mesh(m, order, false);
+        m.face_owner.clear();
+        std::vector<u32> off, nodes, ids;
+        u64 hexc = 0, skipped = 0;
+        CHECK_EQ(openfoam_hex_cells(m, off, nodes, ids, hexc, skipped), (int)kOk);
+        CHECK_EQ(hexc, 0);
+        CHECK_EQ(skipped, m.cell_count());
+        CHECK(off.empty() && nodes.empty() && ids.empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CGNS：结构化 Zone（VertexSize → 单元数 = VertexSize-1）+ 与打包链路的衔接
 // 样例由 tools/make_cgns_structured.py 生成，落在 cgns_data/ 下。
 // ---------------------------------------------------------------------------
@@ -782,6 +901,26 @@ static void test_cgns_poly() {
             shared_leak = true;
     }
     CHECK(!shared_leak);
+
+    // R2：面环拓扑要跟着读出来（2 个单元、12 张面、50 个面顶点）
+    CHECK_EQ(m.cell_face_offsets.size(), 3u);
+    CHECK_EQ(m.cell_face_ids.size(), 13u);
+    CHECK_EQ(m.poly_face_offsets.size(), 13u);
+    CHECK_EQ(m.poly_face_verts.size(), 50u);
+    {
+        PolyFaceTopology topo(&m.cell_face_offsets, &m.cell_face_ids,
+                              &m.poly_face_offsets, &m.poly_face_verts);
+        CellQualityFlags qf;
+        CellQuality q;
+        CHECK_EQ(compute_cell_quality(m.cell_offsets, m.cell_nodes, m.points,
+                                      qf, &topo, q), (int)kOk);
+        if (q.volume.size() == 2) {
+            std::printf("  poly cells vol=%.9f %.9f\n",
+                        (double)q.volume[0], (double)q.volume[1]);
+            CHECK(std::fabs((f64)q.volume[0] - 1.1875) < 1e-9);   // 五棱柱
+            CHECK(std::fabs((f64)q.volume[1] - 1.0) < 1e-9);      // 立方体
+        }
+    }
 
     // 打包：11 张面 → 三角化后 24 个三角形（两个五边形各 3 个、九个四边形各 2 个）
     {
@@ -1151,6 +1290,232 @@ static void test_cell_quality() {
 }
 
 // ---------------------------------------------------------------------------
+// 多面体（面环）体积：立方体 / 正四面体 / 无拓扑 / 越界表
+// ---------------------------------------------------------------------------
+static void test_poly_quality() {
+    std::printf("[quality-poly]\n");
+
+    // 单位立方体：8 个节点 + 6 个四边形面。面环按 OpenFOAM 的「法向朝外」约定，
+    // 与 CGNS 模板里底面 0-1-2-3 的方向相反——多面体路径只看面环，不看节点顺序。
+    const f64 cube[8][3] = {
+        { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
+        { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 }
+    };
+    std::vector<f64> cpts;
+    std::vector<u32> cnodes;
+    for (u32 i = 0; i < 8; ++i) {
+        cpts.push_back(cube[i][0]);
+        cpts.push_back(cube[i][1]);
+        cpts.push_back(cube[i][2]);
+        cnodes.push_back(i);
+    }
+    const u32 cube_faces[6][4] = {
+        { 0, 3, 2, 1 }, { 4, 5, 6, 7 }, { 0, 1, 5, 4 },
+        { 1, 2, 6, 5 }, { 2, 3, 7, 6 }, { 3, 0, 4, 7 }
+    };
+    std::vector<u32> cface_off;
+    std::vector<u32> cface_ids;
+    std::vector<u32> cvert;
+    cface_off.push_back(0);
+    for (u32 f = 0; f < 6; ++f) {
+        for (u32 k = 0; k < 4; ++k) cvert.push_back(cube_faces[f][k]);
+        cface_off.push_back((u32)cvert.size());
+        cface_ids.push_back(f);
+    }
+    std::vector<u32> ccoff;
+    ccoff.push_back(0);
+    ccoff.push_back(6);      // 6 个面引用（= cell_face_ids.size()）
+    std::vector<u32> ccell;  // 单元 → 节点区间
+    ccell.push_back(0);
+    ccell.push_back(8);
+    PolyFaceTopology poly(&ccoff, &cface_ids, &cface_off, &cvert);
+
+    CellQualityFlags flags;
+    {
+        CellQuality q;
+        CHECK_EQ(compute_cell_quality(ccell, cnodes, cpts, flags, &poly, q), (int)kOk);
+        if (q.volume.size() == 1) {
+            std::printf("  poly cube vol=%.12f asp=%.6f jac=%.6f\n",
+                        (double)q.volume[0], (double)q.aspect[0],
+                        (double)q.jacobian[0]);
+            CHECK(std::fabs((f64)q.volume[0] - 1.0) < 1e-9);
+            // 8 节点仍走模板，长宽比/雅可比照旧有效
+            CHECK(near_rel(q.aspect[0], 1.0, 1e-6));
+            CHECK(near_rel(q.jacobian[0], 1.0, 1e-6));
+        }
+    }
+
+    // 平移离开原点：散度求和不能被原点位置影响
+    {
+        std::vector<f64> tp(cpts);
+        for (size_t i = 0; i + 2 < tp.size(); i += 3) {
+            tp[i] += 10.0; tp[i + 1] -= 7.5; tp[i + 2] += 3.25;
+        }
+        CellQuality qt;
+        CHECK_EQ(compute_cell_quality(ccell, cnodes, tp, flags, &poly, qt), (int)kOk);
+        if (qt.volume.size() == 1)
+            CHECK(std::fabs((f64)qt.volume[0] - 1.0) < 1e-9);
+    }
+
+    // 面绕序故意弄反一半（奇偶面一正一反）：靠质心定向仍应得到 1
+    {
+        std::vector<u32> moff, mids, mverts;
+        moff.push_back(0);
+        for (u32 f = 0; f < 6; ++f) {
+            for (u32 k = 0; k < 4; ++k) {
+                const bool rev = (f % 2) != 0;
+                mverts.push_back(cube_faces[f][rev ? (3 - k) : k]);
+            }
+            moff.push_back((u32)mverts.size());
+            mids.push_back(f);
+        }
+        PolyFaceTopology pm(&ccoff, &mids, &moff, &mverts);
+        CellQuality qm;
+        CHECK_EQ(compute_cell_quality(ccell, cnodes, cpts, flags, &pm, qm), (int)kOk);
+        if (qm.volume.size() == 1) {
+            std::printf("  poly cube (mixed winding) vol=%.12f\n", (double)qm.volume[0]);
+            CHECK(std::fabs((f64)qm.volume[0] - 1.0) < 1e-9);
+        }
+    }
+
+    // 正四面体：4 个三角形面，体积必须与模板路径一模一样
+    {
+        const f64 tet[4][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+        std::vector<f64> tp;
+        std::vector<u32> tn;
+        for (u32 i = 0; i < 4; ++i) {
+            tp.push_back(tet[i][0]);
+            tp.push_back(tet[i][1]);
+            tp.push_back(tet[i][2]);
+            tn.push_back(i);
+        }
+        const u32 tet_faces[4][3] = { { 0, 2, 1 }, { 0, 1, 3 },
+                                      { 1, 2, 3 }, { 0, 3, 2 } };
+        std::vector<u32> foff, fids, verts;
+        foff.push_back(0);
+        for (u32 f = 0; f < 4; ++f) {
+            for (u32 k = 0; k < 3; ++k) verts.push_back(tet_faces[f][k]);
+            foff.push_back((u32)verts.size());
+            fids.push_back(f);
+        }
+        std::vector<u32> coff;
+        coff.push_back(0);
+        coff.push_back(4);
+        std::vector<u32> tcell;   // 单元 → 节点区间（4 个节点）
+        tcell.push_back(0);
+        tcell.push_back(4);
+        PolyFaceTopology tp_topo(&coff, &fids, &foff, &verts);
+
+        CellQuality qtpl, qpoly;
+        CHECK_EQ(compute_cell_quality(tcell, tn, tp, flags, qtpl), (int)kOk);
+        CHECK_EQ(compute_cell_quality(tcell, tn, tp, flags, &tp_topo, qpoly), (int)kOk);
+        if (qtpl.volume.size() == 1 && qpoly.volume.size() == 1) {
+            std::printf("  tet vol template=%.12f poly=%.12f\n",
+                        (double)qtpl.volume[0], (double)qpoly.volume[0]);
+            CHECK(std::fabs((f64)qtpl.volume[0] - 1.0 / 6.0) < 1e-6);
+            CHECK(std::fabs((f64)qpoly.volume[0] - (f64)qtpl.volume[0]) < 1e-12);
+        }
+    }
+
+    // 五棱柱（10 节点、7 个面）：模板路径不认这个节点数，只能靠面环。
+    // 底面积 1.1875、高 1 → 体积 1.1875；poly = 0 时仍是 0（旧行为）。
+    {
+        const f64 prism[10][3] = {
+            { 0.0, 0.0, 0.0 }, { 1.0, 0.0, 0.0 }, { 1.5, 0.5, 0.0 },
+            { 0.75, 1.0, 0.0 }, { 0.0, 1.0, 0.0 },
+            { 0.0, 0.0, 1.0 }, { 1.0, 0.0, 1.0 }, { 1.5, 0.5, 1.0 },
+            { 0.75, 1.0, 1.0 }, { 0.0, 1.0, 1.0 }
+        };
+        std::vector<f64> pp;
+        std::vector<u32> pn;
+        for (u32 i = 0; i < 10; ++i) {
+            pp.push_back(prism[i][0]);
+            pp.push_back(prism[i][1]);
+            pp.push_back(prism[i][2]);
+            pn.push_back(i);
+        }
+        const u32 pf[7][5] = {
+            { 0, 1, 2, 3, 4 }, { 5, 6, 7, 8, 9 },
+            { 0, 1, 6, 5, 0 }, { 1, 2, 7, 6, 0 },
+            { 2, 3, 8, 7, 0 }, { 3, 4, 9, 8, 0 },
+            { 4, 0, 5, 9, 0 }
+        };
+        const u32 pnv[7] = { 5, 5, 4, 4, 4, 4, 4 };
+        std::vector<u32> foff, fids, verts;
+        foff.push_back(0);
+        for (u32 f = 0; f < 7; ++f) {
+            for (u32 k = 0; k < pnv[f]; ++k) verts.push_back(pf[f][k]);
+            foff.push_back((u32)verts.size());
+            fids.push_back(f);
+        }
+        std::vector<u32> coff;
+        coff.push_back(0);
+        coff.push_back(7);   // 7 个面引用
+        std::vector<u32> pcell;   // 单元 → 节点区间
+        pcell.push_back(0);
+        pcell.push_back(10);
+        PolyFaceTopology pt_topo(&coff, &fids, &foff, &verts);
+
+        CellQuality qp;
+        CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, &pt_topo, qp), (int)kOk);
+        if (qp.volume.size() == 1) {
+            std::printf("  prism vol=%.9f asp=%.1f skew=%.1f jac=%.1f\n",
+                        (double)qp.volume[0], (double)qp.aspect[0],
+                        (double)qp.skew[0], (double)qp.jacobian[0]);
+            CHECK(std::fabs((f64)qp.volume[0] - 1.1875) < 1e-9);
+            // 多面体：其余三项不适用，必须是 0（不是 NaN、不是未初始化）
+            CHECK(qp.aspect[0] == 0.0f);
+            CHECK(qp.skew[0] == 0.0f);
+            CHECK(qp.jacobian[0] == 0.0f);
+        }
+
+        CellQuality qn;
+        CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, qn), (int)kOk);
+        if (qn.volume.size() == 1) {
+            std::printf("  prism vol(poly=nullptr)=%.1f\n", (double)qn.volume[0]);
+            CHECK(qn.volume[0] == 0.0f);      // 旧行为：不认识的节点数 → 0
+        }
+
+        // 越界/空表：一律 kCorrupt，不能崩
+        {
+            std::vector<u32> empty;
+            PolyFaceTopology pe(&empty, &empty, &empty, &empty);
+            CellQuality qe;
+            CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, &pe, qe), (int)kCorrupt);
+        }
+        {
+            // 面号越界（表里只有 7 个面）
+            std::vector<u32> badids = fids;
+            badids[3] = 7;
+            PolyFaceTopology pb(&coff, &badids, &foff, &verts);
+            CellQuality qb;
+            CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, &pb, qb), (int)kCorrupt);
+        }
+        {
+            // 节点号越界（共 10 个节点）
+            std::vector<u32> badv = verts;
+            badv[5] = 10;
+            PolyFaceTopology pb(&coff, &fids, &foff, &badv);
+            CellQuality qb;
+            CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, &pb, qb), (int)kCorrupt);
+        }
+        {
+            // cell_face_offsets 长度对不上（应为本单元数 + 1 = 2）
+            std::vector<u32> badc(3, 0);
+            badc[2] = (u32)fids.size();
+            PolyFaceTopology pb(&badc, &fids, &foff, &verts);
+            CellQuality qb;
+            CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, &pb, qb), (int)kCorrupt);
+            // 面表最后一项超过 face_verts 长度
+            std::vector<u32> badf = foff;
+            badf[badf.size() - 1] = (u32)verts.size() + 1;
+            PolyFaceTopology pf2(&coff, &fids, &badf, &verts);
+            CHECK_EQ(compute_cell_quality(pcell, pn, pp, flags, &pf2, qb), (int)kCorrupt);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 结构化索引空间的质量场：角点顺序必须与「逐单元显式 8 节点表」一致
 // ---------------------------------------------------------------------------
 static void test_structured_quality() {
@@ -1296,10 +1661,12 @@ int main() {
     test_tribvh();
     test_frustum();
     test_openfoam();
+    test_openfoam_hex_cells();
     test_cgns_structured();
     test_cgns_poly();
     test_field_and_cell_topo();
     test_cell_quality();
+    test_poly_quality();
     test_structured_quality();
     test_cgns_node_index();
 
